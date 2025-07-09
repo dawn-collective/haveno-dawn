@@ -7,27 +7,32 @@
   )
 </div>
 
-## About Haveno-dawn
+## About Dawnswap
 
 Dawn is a collective dedicated to the principles of anonymity, autonomy, and decentralization. We envision a society free from censorship, corporate overreach, and government control, where technology serves all equally.
 
 Decentralization is not just an idea, it is an ideal to be actively pursued. Our mission is to give back control to the individual, starting with financial sovereignty.
 
-Haveno is an open-source, decentralized exchange platform built around Monero as a base currency, with networks hosted and maintained by the community. Our network, Haveno-dawn, is an independent instance of Haveno hosted by the collective. By launching Haveno-dawn, we aim to build trust and strengthen the resilience of the Monero ecosystem, ensuring that no single network becomes a point of failure or control.
+Haveno is an open-source, decentralized exchange platform built around Monero as a base currency, with networks hosted and maintained by the community. Our network, Dawnswap, is an independent instance of Haveno hosted by the collective. By launching Dawnswap, we aim to build trust and strengthen the resilience of the Monero ecosystem, ensuring that no single network becomes a point of failure or control.
 
 > This is not the main Haveno repository. For information on the core Haveno project, please visit haveno-dex/haveno.
 
-## Characteristics of the Dawn network
+## Characteristics of the Dawnswap network
 
-- Minimum trade and deposit amount reduced to **0.02 XMR** (default: 0.1 XMR)
-- Minimum deposit percentage reduced to **5%** (default: 15%)
-- Fees set to **0.1% maker** and **0.5% taker** to cover server cost and maintain a self-sustaining network
-- Custom installation paths for side-by-side use with other networks
-- Reliable infrastructure for maximum availability
+- Crypto currencies: XMR, USDT, ETH, BTC, LTC, BCH, DAI
+- Wide range of fiat currencies and payment methods to choose from
+- Minimum trade and deposit amount reduced to 0.02 XMR (default: 0.1 XMR)
+- Minimum deposit percentage reduced to 5% (default: 15%)
+- Fees set to 0.6% to cover systems cost and maintain a self-sustaining network
+- Custom installation paths for side-by-side use with other Haveno based networks
+- Arbitrators 24/7 available for timely dispute resolution following official Haveno procedure
+- Non-Custodial: Users maintain control over their funds
+- Privacy-Focused: Utilizes Monero and Tor for secure transactions
+- Reliable decentralized infrastructure for maximum availability
 
 ## Installation
 
-Haveno-dawn can be installed by [downloading the latest release](https://github.com/dawn-collective/haveno-dawn/releases) for your operating system.
+Dawnswap can be installed by [downloading the latest release](https://github.com/dawn-collective/haveno-dawn/releases) for your operating system.
 
 You can also compile your own binaries [following these instructions](https://github.com/dawn-collective/haveno-dawn/blob/master/docs/installing.md).
 
@@ -35,4 +40,4 @@ You can also compile your own binaries [following these instructions](https://gi
 
 If you encounter any bug related to our network or our customization, please open an issue.
 
-For donations, please [donate to the Haveno project maintainers directly](https://github.com/haveno-dex/haveno?tab=readme-ov-file#support). If you really want to donate to Haveno-dawn directly, get in touch.
+For donations, please [donate to the Haveno project maintainers directly](https://github.com/haveno-dex/haveno?tab=readme-ov-file#support). If you really want to donate to Dawnswap directly, get in touch.
