@@ -1,6 +1,6 @@
-# Build and run Haveno-dawn
+# Build and run Dawnswap
 
-These are the steps to build and run Haveno-dawn.
+These are the steps to build and run Dawnswap.
 
 ## Install dependencies
 
@@ -25,7 +25,7 @@ sdk install java 21.0.2.fx-librca
 
 Restart the terminal for the changes to take effect.
 
-## Build Haveno-dawn
+## Build Dawnswap
 
 If it's the first time you are building Haveno, run the following commands to download the repository, the needed dependencies, and build the latest release:
 
@@ -46,10 +46,10 @@ git pull
 make clean && make
 ```
 
-## Run Haveno-dawn
+## Run Dawnswap
 
 > [!note]
-> When you run Haveno-dawn, your application folder will be installed to:
+> When you run haveno-dawn, your application folder will be installed to:
 > * Linux: `~/.local/share/Haveno-dawn/`
 > * macOS: `~/Library/Application\ Support/Haveno-dawn/`
 > * Windows: `~\AppData\Roaming\Haveno-dawn\`
