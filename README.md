@@ -19,7 +19,7 @@ Haveno is an open-source, decentralized exchange platform built around Monero as
 
 ## Characteristics of the Dawnswap network
 
-- Crypto currencies: XMR, USDT, ETH, BTC, LTC, BCH, DAI
+- Crypto currencies: XMR, USDT, USDC, ETH, BTC, LTC, BCH, DAI
 - Wide range of fiat currencies and payment methods to choose from
 - Minimum trade and deposit amount reduced to 0.02 XMR (default: 0.1 XMR)
 - Minimum deposit percentage reduced to 5% (default: 15%)
