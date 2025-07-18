@@ -45,7 +45,7 @@ For donations, please [donate to the Haveno project maintainers directly](https:
 
 ## PGP public key
 
-Save our PGP public key always be able to check any signed release / data or important communication is authentic and from us.
+Save our PGP public key to always be able to check any signed release / data or important communication is authentic and from us.
 
 -----BEGIN PGP PUBLIC KEY BLOCK-----
 
