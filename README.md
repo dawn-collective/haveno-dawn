@@ -42,3 +42,22 @@ You can also compile your own binaries [following these instructions](https://gi
 If you encounter any bug related to our network or our customization, please open an issue.
 
 For donations, please [donate to the Haveno project maintainers directly](https://github.com/haveno-dex/haveno?tab=readme-ov-file#support). If you really want to donate to Dawnswap directly, get in touch.
+
+## PGP public key
+
+Save our PGP public key always be able to check any signed release / data or important communication is authentic and from us.
+
+-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mDMEaEL5cxYJKwYBBAHaRw8BAQdArx90QFXzvm7IM4hoXo74TTchGeMD6kOULx7X
+DNR8q1W0D2Rhd24tY29sbGVjdGl2ZYiZBBMWCgBBFiEE2LN6t+JSS2Rs5+ory/r6
+pxIYqqIFAmhC+XMCGwMFCQlnlD0FCwkIBwICIgIGFQoJCAsCBBYCAwECHgcCF4AA
+CgkQy/r6pxIYqqIJyAEAmUUS41PyuGzzYu5wN9KT3o4L/ZbJZfzdOe5N/6M/k0sB
+AOnzi0E5yLU49AMwDI1Qz7i/jStRfQcPlA2LAJPpHMYHuDgEaEL5cxIKKwYBBAGX
+VQEFAQEHQPIZsiGMMbhq/g6+kZDiWW80lpVW8mtYlsdQHYo0C7p9AwEIB4h+BBgW
+CgAmFiEE2LN6t+JSS2Rs5+ory/r6pxIYqqIFAmhC+XMCGwwFCQlnlD0ACgkQy/r6
+pxIYqqKQawD+N57UyCLXfQXStmsZIXl3XQJA7nxr0bRO8gOtKYngHR0A/itn/eSG
+q/v0Ix+zEjHYdYCdnJ1Jp/3yO2KB4siPaqkK
+=vkpV
+
+-----END PGP PUBLIC KEY BLOCK-----
