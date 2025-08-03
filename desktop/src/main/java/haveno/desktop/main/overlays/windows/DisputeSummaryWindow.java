@@ -34,7 +34,6 @@ import haveno.core.support.dispute.DisputeManager;
 import haveno.core.support.dispute.DisputeResult;
 import haveno.core.support.dispute.arbitration.ArbitrationManager;
 import haveno.core.support.dispute.mediation.MediationManager;
-import haveno.core.support.dispute.refund.RefundManager;
 import haveno.core.trade.Contract;
 import haveno.core.trade.HavenoUtils;
 import haveno.core.trade.Trade;
@@ -221,37 +220,43 @@ public class DisputeSummaryWindow extends Overlay<DisputeSummaryWindow> {
             disputeResult.setSummaryNotes(peersDisputeResult.summaryNotesProperty().get());
             disputeResult.setSubtractFeeFrom(peersDisputeResult.getSubtractFeeFrom());
 
-            buyerGetsTradeAmountRadioButton.setDisable(true);
-            buyerGetsAllRadioButton.setDisable(true);
-            sellerGetsTradeAmountRadioButton.setDisable(true);
-            sellerGetsAllRadioButton.setDisable(true);
-            customRadioButton.setDisable(true);
-
-            buyerPayoutAmountInputTextField.setDisable(true);
-            sellerPayoutAmountInputTextField.setDisable(true);
-            buyerPayoutAmountInputTextField.setEditable(false);
-            sellerPayoutAmountInputTextField.setEditable(false);
-
-            reasonWasBugRadioButton.setDisable(true);
-            reasonWasUsabilityIssueRadioButton.setDisable(true);
-            reasonProtocolViolationRadioButton.setDisable(true);
-            reasonNoReplyRadioButton.setDisable(true);
-            reasonWasScamRadioButton.setDisable(true);
-            reasonWasOtherRadioButton.setDisable(true);
-            reasonWasBankRadioButton.setDisable(true);
-            reasonWasOptionTradeRadioButton.setDisable(true);
-            reasonWasSellerNotRespondingRadioButton.setDisable(true);
-            reasonWasWrongSenderAccountRadioButton.setDisable(true);
-            reasonWasPeerWasLateRadioButton.setDisable(true);
-            reasonWasTradeAlreadySettledRadioButton.setDisable(true);
-
+            disableTradeAmountPayoutControls();
             applyTradeAmountRadioButtonStates();
+        } else if (trade.isPayoutPublished()) {
+            log.warn("Payout is already published for {} {}, disabling payout controls", trade.getClass().getSimpleName(), trade.getId());
+            disableTradeAmountPayoutControls();
         }
 
         setReasonRadioButtonState();
 
         addSummaryNotes();
         addButtons(contract);
+    }
+
+    private void disableTradeAmountPayoutControls() {
+        buyerGetsTradeAmountRadioButton.setDisable(true);
+        buyerGetsAllRadioButton.setDisable(true);
+        sellerGetsTradeAmountRadioButton.setDisable(true);
+        sellerGetsAllRadioButton.setDisable(true);
+        customRadioButton.setDisable(true);
+
+        buyerPayoutAmountInputTextField.setDisable(true);
+        sellerPayoutAmountInputTextField.setDisable(true);
+        buyerPayoutAmountInputTextField.setEditable(false);
+        sellerPayoutAmountInputTextField.setEditable(false);
+
+        reasonWasBugRadioButton.setDisable(true);
+        reasonWasUsabilityIssueRadioButton.setDisable(true);
+        reasonProtocolViolationRadioButton.setDisable(true);
+        reasonNoReplyRadioButton.setDisable(true);
+        reasonWasScamRadioButton.setDisable(true);
+        reasonWasOtherRadioButton.setDisable(true);
+        reasonWasBankRadioButton.setDisable(true);
+        reasonWasOptionTradeRadioButton.setDisable(true);
+        reasonWasSellerNotRespondingRadioButton.setDisable(true);
+        reasonWasWrongSenderAccountRadioButton.setDisable(true);
+        reasonWasPeerWasLateRadioButton.setDisable(true);
+        reasonWasTradeAlreadySettledRadioButton.setDisable(true);
     }
 
     private void addInfoPane() {
@@ -355,22 +360,11 @@ public class DisputeSummaryWindow extends Overlay<DisputeSummaryWindow> {
         BigInteger sellerAmount = HavenoUtils.parseXmr(sellerPayoutAmountInputTextField.getText());
         Contract contract = dispute.getContract();
         BigInteger tradeAmount = contract.getTradeAmount();
-        BigInteger available = tradeAmount
+        BigInteger expected = tradeAmount
                 .add(trade.getBuyer().getSecurityDeposit())
                 .add(trade.getSeller().getSecurityDeposit());
         BigInteger totalAmount = buyerAmount.add(sellerAmount);
-
-        boolean isRefundAgent = getDisputeManager(dispute) instanceof RefundManager;
-        if (isRefundAgent) {
-            // We allow to spend less in case of RefundAgent or even zero to both, so in that case no payout tx will
-            // be made
-            return totalAmount.compareTo(available) <= 0;
-        } else {
-            if (totalAmount.compareTo(BigInteger.ZERO) <= 0) {
-                return false;
-            }
-            return totalAmount.compareTo(available) == 0;
-        }
+        return totalAmount.compareTo(expected) == 0 || totalAmount.compareTo(trade.getWallet().getBalance()) == 0; // allow spending the expected amount or full wallet balance in case a deposit transaction was dropped
     }
 
     private void applyCustomAmounts(InputTextField inputTextField, boolean oldFocusValue, boolean newFocusValue) {
@@ -593,16 +587,27 @@ public class DisputeSummaryWindow extends Overlay<DisputeSummaryWindow> {
                     !trade.isPayoutPublished()) {
 
                 // create payout tx
-                MoneroTxWallet payoutTx = arbitrationManager.createDisputePayoutTx(trade, dispute.getContract(), disputeResult, true);
+                try {
+                    MoneroTxWallet payoutTx = arbitrationManager.createDisputePayoutTx(trade, dispute.getContract(), disputeResult, true);
 
-                // show confirmation
-                showPayoutTxConfirmation(contract,
-                        payoutTx,
-                        () -> doClose(closeTicketButton, cancelButton),
-                        () -> {
-                            closeTicketButton.setDisable(false);
-                            cancelButton.setDisable(false);
-                        });
+                    // show confirmation
+                    showPayoutTxConfirmation(contract,
+                            payoutTx,
+                            () -> doClose(closeTicketButton, cancelButton),
+                            () -> {
+                                closeTicketButton.setDisable(false);
+                                cancelButton.setDisable(false);
+                            });
+                } catch (Exception ex) {
+                    if (trade.isPayoutPublished()) {
+                        doClose(closeTicketButton, cancelButton);
+                    } else {
+                        log.error("Error creating dispute payout tx for dispute: " + ex.getMessage(), ex);
+                        new Popup().error(ex.getMessage()).show();
+                        closeTicketButton.setDisable(false);
+                        cancelButton.setDisable(false);
+                    }
+                }
             } else {
                 doClose(closeTicketButton, cancelButton);
             }

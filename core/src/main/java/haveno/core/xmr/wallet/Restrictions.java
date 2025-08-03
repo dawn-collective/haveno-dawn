@@ -57,20 +57,28 @@ public class Restrictions {
         return MIN_TRADE_AMOUNT;
     }
 
-    public static double getDefaultSecurityDepositAsPercent() {
+    public static double getDefaultSecurityDepositPct() {
         return MIN_SECURITY_DEPOSIT_PCT;
     }
 
-    public static double getMinSecurityDepositAsPercent() {
+    public static double getMinSecurityDepositPct() {
         return MIN_SECURITY_DEPOSIT_PCT;
     }
 
-    public static double getMaxSecurityDepositAsPercent() {
+    public static double getMaxSecurityDepositPct() {
         return MAX_SECURITY_DEPOSIT_PCT;
     }
 
     public static BigInteger getMinSecurityDeposit() {
         return MIN_SECURITY_DEPOSIT;
+    }
+
+    public static int getMaxExtraInfoLength() {
+        return MAX_EXTRA_INFO_LENGTH;
+    }
+
+    public static int getMaxOffersWithSharedFunds() {
+        return MAX_OFFERS_WITH_SHARED_FUNDS;
     }
 
     // This value must be lower than MIN_BUYER_SECURITY_DEPOSIT and SELLER_SECURITY_DEPOSIT

@@ -37,6 +37,7 @@ import haveno.core.trade.HavenoUtils;
 import haveno.core.trade.MakerTrade;
 import haveno.core.trade.Trade;
 import haveno.core.trade.TradeManager;
+import haveno.core.trade.protocol.TradeProtocol;
 import haveno.core.user.Preferences;
 import haveno.core.user.User;
 import haveno.core.xmr.listeners.XmrBalanceListener;
@@ -298,8 +299,8 @@ public class XmrWalletService extends XmrWalletBase {
         return false;
     }
 
-    public MoneroDaemonRpc getDaemon() {
-        return xmrConnectionService.getDaemon();
+    public MoneroDaemonRpc getMonerod() {
+        return xmrConnectionService.getMonerod();
     }
 
     public boolean isProxyApplied() {
@@ -307,7 +308,7 @@ public class XmrWalletService extends XmrWalletBase {
     }
 
     public boolean isProxyApplied(boolean wasWalletSynced) {
-        return preferences.isProxyApplied(wasWalletSynced) && xmrConnectionService.isProxyApplied();
+        return xmrConnectionService.isProxyApplied() || preferences.isProxyApplied(wasWalletSynced);
     }
 
     public String getWalletPassword() {
@@ -441,6 +442,12 @@ public class XmrWalletService extends XmrWalletBase {
         if (name.contains(File.separator)) throw new IllegalArgumentException("Path not expected: " + name);
     }
 
+    public MoneroTxWallet createTx(List<MoneroDestination> destinations) {
+        MoneroTxWallet tx = createTx(new MoneroTxConfig().setAccountIndex(0).setDestinations(destinations).setRelay(false).setCanSplit(false));
+        //printTxs("XmrWalletService.createTx", tx);
+        return tx;
+    }
+
     public MoneroTxWallet createTx(MoneroTxConfig txConfig) {
         synchronized (walletLock) {
             synchronized (HavenoUtils.getWalletFunctionLock()) {
@@ -455,18 +462,30 @@ public class XmrWalletService extends XmrWalletBase {
         }
     }
 
-    public String relayTx(String metadata) {
+    public List<MoneroTxWallet> createSweepTxs(String address) {
+        return createSweepTxs(new MoneroTxConfig().setAccountIndex(0).setAddress(address).setRelay(false));
+    }
+
+    public List<MoneroTxWallet> createSweepTxs(MoneroTxConfig txConfig) {
         synchronized (walletLock) {
-            String txId = wallet.relayTx(metadata);
-            requestSaveWallet();
-            return txId;
+            synchronized (HavenoUtils.getWalletFunctionLock()) {
+                List<MoneroTxWallet> txs = wallet.sweepUnlocked(txConfig);
+                if (Boolean.TRUE.equals(txConfig.getRelay())) {
+                    for (MoneroTxWallet tx : txs) cachedTxs.addFirst(tx);
+                    cacheWalletInfo();
+                    requestSaveWallet();
+                }
+                return txs;
+            }
         }
     }
 
-    public MoneroTxWallet createTx(List<MoneroDestination> destinations) {
-        MoneroTxWallet tx = createTx(new MoneroTxConfig().setAccountIndex(0).setDestinations(destinations).setRelay(false).setCanSplit(false));
-        //printTxs("XmrWalletService.createTx", tx);
-        return tx;
+    public List<String> relayTxs(List<String> metadatas) {
+        synchronized (walletLock) {
+            List<String> txIds = wallet.relayTxs(metadatas);
+            requestSaveWallet();
+            return txIds;
+        }
     }
 
     /**
@@ -736,22 +755,22 @@ public class XmrWalletService extends XmrWalletBase {
      */
     public MoneroTx verifyTradeTx(String offerId, BigInteger tradeFeeAmount, String feeAddress, BigInteger sendAmount, String sendAddress, String txHash, String txHex, String txKey, List<String> keyImages) {
         if (txHash == null) throw new IllegalArgumentException("Cannot verify trade tx with null id");
-        MoneroDaemonRpc daemon = getDaemon();
+        MoneroDaemonRpc monerod = getMonerod();
         MoneroWallet wallet = getWallet();
         MoneroTx tx = null;
         synchronized (lock) {
             try {
 
                 // verify tx not submitted to pool
-                tx = daemon.getTx(txHash);
+                tx = monerod.getTx(txHash);
                 if (tx != null) throw new RuntimeException("Tx is already submitted");
 
                 // submit tx to pool
-                MoneroSubmitTxResult result = daemon.submitTxHex(txHex, true); // TODO (woodser): invert doNotRelay flag to relay for library consistency?
+                MoneroSubmitTxResult result = monerod.submitTxHex(txHex, true); // TODO (woodser): invert doNotRelay flag to relay for library consistency?
                 if (!result.isGood()) throw new RuntimeException("Failed to submit tx to daemon: " + JsonUtils.serialize(result));
 
                 // get pool tx which has weight and size
-                for (MoneroTx poolTx : daemon.getTxPool()) if (poolTx.getHash().equals(txHash)) tx = poolTx;
+                for (MoneroTx poolTx : monerod.getTxPool()) if (poolTx.getHash().equals(txHash)) tx = poolTx;
                 if (tx == null) throw new RuntimeException("Tx is not in pool after being submitted");
 
                 // verify key images
@@ -806,9 +825,9 @@ public class XmrWalletService extends XmrWalletBase {
                 throw e;
             } finally {
                 try {
-                    daemon.flushTxPool(txHash); // flush tx from pool
+                    monerod.flushTxPool(txHash); // flush tx from pool
                 } catch (MoneroRpcError err) {
-                    System.out.println(daemon.getRpcConnection());
+                    System.out.println(monerod.getRpcConnection());
                     throw err.getCode().equals(-32601) ? new RuntimeException("Failed to flush tx from pool. Arbitrator must use trusted, unrestricted daemon") : err;
                 }
             }
@@ -837,7 +856,7 @@ public class XmrWalletService extends XmrWalletBase {
         }
 
         // get fee estimates per kB from daemon
-        MoneroFeeEstimate feeEstimates = getDaemon().getFeeEstimate();
+        MoneroFeeEstimate feeEstimates = getMonerod().getFeeEstimate();
         BigInteger baseFeeEstimate = feeEstimates.getFees().get(priority.ordinal() - 1);
         BigInteger qmask = feeEstimates.getQuantizationMask();
         log.info("Monero base fee estimate={}, qmask={}", baseFeeEstimate, qmask);
@@ -861,8 +880,8 @@ public class XmrWalletService extends XmrWalletBase {
         synchronized (txCache) {
 
             // fetch txs
-            if (getDaemon() == null) xmrConnectionService.verifyConnection(); // will throw
-            List<MoneroTx> txs = getDaemon().getTxs(txHashes, true);
+            if (getMonerod() == null) xmrConnectionService.verifyConnection(); // will throw
+            List<MoneroTx> txs = getMonerod().getTxs(txHashes, true);
 
             // store to cache
             for (MoneroTx tx : txs) txCache.put(tx.getHash(), Optional.of(tx));
@@ -1413,8 +1432,8 @@ public class XmrWalletService extends XmrWalletBase {
 
             // open or create wallet main wallet
             if (wallet == null) {
-                MoneroDaemonRpc daemon = xmrConnectionService.getDaemon();
-                log.info("Initializing main wallet with monerod=" + (daemon == null ? "null" : daemon.getRpcConnection().getUri()));
+                MoneroDaemonRpc monerod = xmrConnectionService.getMonerod();
+                log.info("Initializing main wallet with monerod=" + (monerod == null ? "null" : monerod.getRpcConnection().getUri()));
                 if (walletExists(MONERO_WALLET_NAME)) {
                     wallet = openWallet(MONERO_WALLET_NAME, rpcBindPort, isProxyApplied(wasWalletSynced));
                 } else if (Boolean.TRUE.equals(xmrConnectionService.isConnected())) {
@@ -1852,8 +1871,8 @@ public class XmrWalletService extends XmrWalletBase {
 
             // switch if wallet disconnected
             if (Boolean.TRUE.equals(connection.isConnected() && !wallet.isConnectedToDaemon())) {
-                log.warn("Switching to next best connection because main wallet is disconnected");
-                if (requestSwitchToNextBestConnection()) return; // calls back to this method
+                log.warn("Main wallet is disconnected from monerod, requesting switch to next best connection");
+                if (requestSwitchToNextBestConnection(connection)) return; // calls back to this method
             }
 
             // update poll period
@@ -1926,9 +1945,9 @@ public class XmrWalletService extends XmrWalletBase {
         doMaybeInitMainWallet(true, MAX_SYNC_ATTEMPTS);
     }
 
-    public void handleWalletError(Exception e, MoneroRpcConnection sourceConnection) {
+    public void handleWalletError(Exception e, MoneroRpcConnection sourceConnection, int numAttempts) {
         if (HavenoUtils.isUnresponsive(e)) forceCloseMainWallet(); // wallet can be stuck a while
-        requestSwitchToNextBestConnection(sourceConnection);
+        if (numAttempts % TradeProtocol.REQUEST_CONNECTION_SWITCH_EVERY_NUM_ATTEMPTS == 0) requestSwitchToNextBestConnection(sourceConnection); // request connection switch every n attempts
         if (wallet == null) doMaybeInitMainWallet(true, MAX_SYNC_ATTEMPTS);
     }
 
@@ -2007,7 +2026,7 @@ public class XmrWalletService extends XmrWalletBase {
             if (!xmrConnectionService.isSyncedWithinTolerance()) {
 
                 // throttle warnings
-                if (System.currentTimeMillis() - lastLogDaemonNotSyncedTimestamp > HavenoUtils.LOG_DAEMON_NOT_SYNCED_WARN_PERIOD_MS) {
+                if (System.currentTimeMillis() - lastLogDaemonNotSyncedTimestamp > HavenoUtils.LOG_MONEROD_NOT_SYNCED_WARN_PERIOD_MS) {
                     log.warn("Monero daemon is not synced within tolerance, height={}, targetHeight={}, monerod={}", xmrConnectionService.chainHeightProperty().get(), xmrConnectionService.getTargetHeight(), xmrConnectionService.getConnection() == null ? null : xmrConnectionService.getConnection().getUri());
                     lastLogDaemonNotSyncedTimestamp = System.currentTimeMillis();
                 }
@@ -2043,7 +2062,7 @@ public class XmrWalletService extends XmrWalletBase {
                                 if (System.currentTimeMillis() - lastLogPollErrorTimestamp > HavenoUtils.LOG_POLL_ERROR_PERIOD_MS) {
                                     log.warn("Error polling main wallet's transactions from the pool: {}", e.getMessage());
                                     lastLogPollErrorTimestamp = System.currentTimeMillis();
-                                    if (System.currentTimeMillis() - lastPollTxsTimestamp > POLL_TXS_TOLERANCE_MS) requestSwitchToNextBestConnection(sourceConnection);
+                                    if (System.currentTimeMillis() - lastPollTxsTimestamp > POLL_TXS_TOLERANCE_MS) ThreadUtils.submitToPool(() -> requestSwitchToNextBestConnection(sourceConnection));
                                 }
                             }
                         }

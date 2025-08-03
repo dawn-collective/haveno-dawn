@@ -32,7 +32,7 @@ If it's the first time you are building Haveno, run the following commands to do
 ```
 git clone https://github.com/dawn-collective/haveno-dawn.git
 cd haveno
-git checkout master
+git checkout v1.1.2
 make
 ```
 
@@ -41,7 +41,7 @@ make
 If you are updating from a previous version, run from the root of the repository:
 
 ```
-git checkout master
+git checkout v1.1.2
 git pull
 make clean && make
 ```
