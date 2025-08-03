@@ -3,7 +3,7 @@
 
 After you already have [`Qubes`](https://www.qubes-os.org/downloads) or [`Whonix`](https://www.whonix.org/wiki/Download) installed:
 
-1. Download [scripts](https://github.com/haveno-dex/haveno/tree/master/scripts/install_whonix_qubes/scripts).
+1. Download [scripts](https://github.com/dawn-collective/haveno-dawn/tree/master/scripts/install_whonix_qubes/scripts).
 2. Move script(s) to their respective destination (`0.*-dom0.sh` -> `dom0`, `1.0-haveno-templatevm.sh` -> `haveno-template`, etc.).
 3. Consecutively execute the following commands in their respective destinations.
 
@@ -47,7 +47,7 @@ $ bash 0.0-dom0.sh && bash 0.1-dom0.sh && bash 0.2-dom0.sh
 <p style="text-align: center;">Example:</p>
 
 ```shell
-% bash 1.0-haveno-templatevm.sh "https://download.bell-sw.com/java/21.0.6+10/bellsoft-jdk21.0.6+10-linux-amd64.deb" "a5e3fd9f5323de5fc188180c91e0caa777863b5b" "https://github.com/haveno-dex/haveno"
+% bash 1.0-haveno-templatevm.sh "https://download.bell-sw.com/java/21.0.6+10/bellsoft-jdk21.0.6+10-linux-amd64.deb" "a5e3fd9f5323de5fc188180c91e0caa777863b5b" "https://github.com/dawn-collective/haveno-dawn"
 ```
 
 #### **In `haveno-template` `TemplateVM`:**
@@ -72,4 +72,4 @@ $ bash 0.0-dom0.sh && bash 0.1-dom0.sh && bash 0.2-dom0.sh
 
 ---
 
-Complete Documentation Can Be Found [Here](https://github.com/haveno-dex/haveno/blob/master/scripts/install_whonix_qubes/INSTALL.md).
+Complete Documentation Can Be Found [Here](https://github.com/dawn-collective/haveno-dawn/blob/master/scripts/install_whonix_qubes/INSTALL.md).

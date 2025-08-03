@@ -14,7 +14,7 @@ modules:
     buildsystem: simple
     sources:
       # - type: git
-      #   url: https://github.com/haveno-dex/haveno
+      #   url: https://github.com/dawn-collective/haveno-dawn
       - type: dir
         path: build
       - type: file

@@ -55,6 +55,6 @@ public class DisputeAgentLookupMap {
         // the table above is updated in the software.
         // as a stopgap measure, replace unknown ones with a link to the Haveno team
         String agentName = getMatrixUserName(onion).replaceAll(Res.get("shared.na"), "haveno");
-        return "https://matrix.to/#/@" + agentName + ":matrix.org";
+        return "https://simplex.chat/contact#/?v=2-7&smp=smp%3A%2F%2Fhejn2gVIqNU6xjtGM3OwQeuk8ZEbDXVJXAlnSBJBWUA%3D%40smp16.simplex.im%2F2_TfwmTOjow1yy24X-hDHMxst7MHh7dK%23%2F%3Fv%3D1-4%26dh%3DMCowBQYDK2VuAyEA89_HDl28EmJQmo1p_oxesZ7evz5lYwTzVTK4qWjmmEU%253D%26q%3Dc%26srv%3Dp3ktngodzi6qrf7w64mmde3syuzrv57y55hxabqcq3l5p6oi7yzze6qd.onion&data=%7B%22groupLinkId%22%3A%22fO3lb4jQthjFcPetUVslww%3D%3D%22%7D";
     }
 }

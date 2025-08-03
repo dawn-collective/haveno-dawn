@@ -18,11 +18,11 @@ USER haveno
 
 WORKDIR /home/haveno
 
-RUN set -ex && git clone https://github.com/haveno-dex/haveno.git && \
-    cd haveno && \
+RUN set -ex && git clone https://github.com/dawn-collective/haveno-dawn.git && \
+    cd haveno-dawn && \
     make skip-tests
 
-WORKDIR /home/haveno/haveno
+WORKDIR /home/haveno/haveno-dawn
 
 ENTRYPOINT [ "./haveno-seednode" ]
 
