@@ -1,6 +1,6 @@
 <div align="center">
 
-  <img src="https://raw.githubusercontent.com/dawn-collective/haveno-dawn/main/logo/haveno_logo_landscape.svg" alt="Haveno Dawn logo">
+  <img src="https://raw.githubusercontent.com/haveno-dex/haveno-meta/721e52919b28b44d12b6e1e5dac57265f1c05cda/logo/haveno_logo_landscape.svg" alt="Haveno logo">
     
   ![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/dawn-collective/haveno-dawn/build.yml?branch=master)
   [![GitHub issues](https://img.shields.io/github/issues-search/dawn-collective/haveno-dawn?color=%23fef2c0&label=Open%20issues&query=is%3Aopen+is%3Aissue)](https://github.com/dawn-collective/haveno-dawn/issues?q=is%3Aopen+is%3Aissue)
