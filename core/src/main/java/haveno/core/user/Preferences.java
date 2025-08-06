@@ -738,7 +738,19 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
     }
 
     public void setUseSoundForNotifications(boolean useSoundForNotifications) {
-        this.useSoundForNotificationsProperty.set(useSoundForNotifications);
+        prefPayload.setUseSoundForNotifications(useSoundForNotifications);
+        requestPersistence();
+    }
+
+    private static final String AUTO_UPDATE_KEY = "auto_update_enabled";
+
+    public void setAutoCheckForUpdates(boolean autoCheckForUpdates) {
+        prefPayload.getDontShowAgainMap().put(AUTO_UPDATE_KEY, autoCheckForUpdates);
+        requestPersistence();
+    }
+
+    public boolean isAutoCheckForUpdates() {
+        return prefPayload.getDontShowAgainMap().getOrDefault(AUTO_UPDATE_KEY, false);
     }
 
     public void setTakeOfferSelectedPaymentAccountId(String value) {

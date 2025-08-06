@@ -77,6 +77,10 @@ public class CoreModule extends AppModule {
 
         bind(NetworkProtoResolver.class).to(CoreNetworkProtoResolver.class);
         bind(PersistenceProtoResolver.class).to(CorePersistenceProtoResolver.class);
+        
+        // Update service binding
+        bind(haveno.core.update.UpdateChecker.class).in(Singleton.class);
+        bind(haveno.core.update.UpdateService.class).in(Singleton.class);
 
         bindConstant().annotatedWith(named(USE_DEV_PRIVILEGE_KEYS)).to(config.useDevPrivilegeKeys);
         bindConstant().annotatedWith(named(USE_DEV_MODE)).to(config.useDevMode);

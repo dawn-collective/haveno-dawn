@@ -116,6 +116,7 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
     private final P2PService p2PService;
     private final TradeManager tradeManager;
     private final OpenOfferManager openOfferManager;
+    private final haveno.core.update.UpdateService updateService;
     @Getter
     private final Preferences preferences;
     private final PrivateNotificationManager privateNotificationManager;
@@ -172,7 +173,8 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
                          AccountAgeWitnessService accountAgeWitnessService,
                          TorNetworkSettingsWindow torNetworkSettingsWindow,
                          CorruptedStorageFileHandler corruptedStorageFileHandler,
-                         Navigation navigation) {
+                         Navigation navigation,
+                         haveno.core.update.UpdateService updateService) {
         this.havenoSetup = havenoSetup;
         this.xmrConnectionService = xmrConnectionService;
         this.user = user;
@@ -196,6 +198,7 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
         this.torNetworkSettingsWindow = torNetworkSettingsWindow;
         this.corruptedStorageFileHandler = corruptedStorageFileHandler;
         this.navigation = navigation;
+        this.updateService = updateService;
 
         TxIdTextField.setPreferences(preferences);
 
@@ -276,6 +279,26 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
         }
 
         UserThread.execute(() -> getShowAppScreen().set(true));
+
+        // Setup update service handlers
+        updateService.setUpdateFoundHandler(latestVersion -> {
+            if (latestVersion != null) {
+                UserThread.execute(() -> {
+                    new Popup().information(Res.get("popup.info.updateAvailable", latestVersion))
+                            .closeButtonText(Res.get("shared.ok"))
+                            .show();
+                });
+            }
+        });
+        
+        updateService.setFirstRunHandler(message -> {
+            UserThread.execute(() -> {
+                new haveno.desktop.main.overlays.windows.UpdatePreferenceWindow(preferences).show();
+            });
+        });
+        
+        // Check for updates after setup is complete
+        UserThread.runAfter(() -> updateService.checkForUpdatesIfEnabled(), 3); // 3 second delay
 
         // show welcome message 
         if (Config.baseCurrencyNetwork() == BaseCurrencyNetwork.XMR_STAGENET) {

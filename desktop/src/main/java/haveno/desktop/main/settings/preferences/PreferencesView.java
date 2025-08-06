@@ -108,7 +108,7 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
 
     private ToggleButton showOwnOffersInOfferBook, useAnimations, useDarkMode, sortMarketCurrenciesNumerically,
             avoidStandbyMode, useSoundForNotifications, useCustomFee, autoConfirmXmrToggle, hideNonAccountPaymentMethodsToggle, denyApiTakerToggle,
-            notifyOnPreReleaseToggle;
+            notifyOnPreReleaseToggle, autoCheckForUpdatesToggle;
     private int gridRow = 0;
     private int displayCurrenciesGridRowIndex = 0;
     private InputTextField ignoreTradersListInputTextField,
@@ -525,6 +525,7 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
         useDarkMode = addSlideToggleButton(root, ++gridRow, Res.get("setting.preferences.useDarkMode"));
         sortMarketCurrenciesNumerically = addSlideToggleButton(root, ++gridRow, Res.get("setting.preferences.sortWithNumOffers"));
         hideNonAccountPaymentMethodsToggle = addSlideToggleButton(root, ++gridRow, Res.get("setting.preferences.onlyShowPaymentMethodsFromAccount"));
+        autoCheckForUpdatesToggle = addSlideToggleButton(root, ++gridRow, Res.get("setting.preferences.autoCheckForUpdates"));
         //denyApiTakerToggle = addSlideToggleButton(root, ++gridRow, Res.get("setting.preferences.denyApiTaker")); // TODO: re-enable?
         //notifyOnPreReleaseToggle = addSlideToggleButton(root, ++gridRow, Res.get("setting.preferences.notifyOnPreRelease"));
         resetDontShowAgainButton = addButton(root, ++gridRow, Res.get("setting.preferences.resetAllFlags"), 0);
@@ -776,6 +777,9 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
         hideNonAccountPaymentMethodsToggle.setOnAction(e -> preferences.setHideNonAccountPaymentMethods(hideNonAccountPaymentMethodsToggle.isSelected()));
         hideNonAccountPaymentMethodsToggle.setDisable(disableToggle);
 
+        autoCheckForUpdatesToggle.setSelected(preferences.isAutoCheckForUpdates());
+        autoCheckForUpdatesToggle.setOnAction(e -> preferences.setAutoCheckForUpdates(autoCheckForUpdatesToggle.isSelected()));
+
         //denyApiTakerToggle.setSelected(preferences.isDenyApiTaker());
         //denyApiTakerToggle.setOnAction(e -> preferences.setDenyApiTaker(denyApiTakerToggle.isSelected()));
 
@@ -854,6 +858,7 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
         useDarkMode.setOnAction(null);
         sortMarketCurrenciesNumerically.setOnAction(null);
         hideNonAccountPaymentMethodsToggle.setOnAction(null);
+        autoCheckForUpdatesToggle.setOnAction(null);
         //denyApiTakerToggle.setOnAction(null);
         //notifyOnPreReleaseToggle.setOnAction(null);
         showOwnOffersInOfferBook.setOnAction(null);
