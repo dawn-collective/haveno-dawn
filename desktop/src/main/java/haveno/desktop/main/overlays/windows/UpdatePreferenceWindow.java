@@ -27,7 +27,7 @@ import javafx.scene.control.Label;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
 
-import static haveno.desktop.util.FormBuilder.*;
+import static haveno.desktop.util.FormBuilder.addMultilineLabel;
 
 public class UpdatePreferenceWindow extends Overlay<UpdatePreferenceWindow> {
     private final Preferences preferences;
