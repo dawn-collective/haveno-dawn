@@ -66,7 +66,7 @@ public class UpdatePreferenceWindow extends Overlay<UpdatePreferenceWindow> {
             Res.get("updatePreferenceWindow.note"), 10);
     }
 
-    private void addButtons() {
+    protected void addButtons() {
         enableButton = new AutoTooltipButton(Res.get("updatePreferenceWindow.enable"));
         enableButton.setOnAction(e -> {
             preferences.setAutoCheckForUpdates(true);
