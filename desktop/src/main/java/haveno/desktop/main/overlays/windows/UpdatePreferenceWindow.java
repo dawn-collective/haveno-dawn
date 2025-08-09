@@ -48,8 +48,11 @@ public class UpdatePreferenceWindow extends Overlay<UpdatePreferenceWindow> {
         addHeadLine();
         addContent();
         addButtons();
-        super.show();
+        applyStyles();
+        display();
     }
+
+    
 
     private void addContent() {
         Label messageLabel = addMultilineLabel(gridPane, ++rowIndex, 
@@ -57,10 +60,10 @@ public class UpdatePreferenceWindow extends Overlay<UpdatePreferenceWindow> {
         messageLabel.setWrapText(true);
         messageLabel.getStyleClass().add("wrap-text");
 
-        Label privacyLabel = addMultilineLabel(gridPane, ++rowIndex, 
-            Res.get("updatePreferenceWindow.privacy"), 10);
-        privacyLabel.setWrapText(true);
-        privacyLabel.getStyleClass().add("wrap-text");
+        Label promptLabel = addMultilineLabel(gridPane, ++rowIndex,
+            Res.get("updatePreferenceWindow.prompt"), 10);
+        promptLabel.setWrapText(true);
+        promptLabel.getStyleClass().add("wrap-text");
 
         addMultilineLabel(gridPane, ++rowIndex, 
             Res.get("updatePreferenceWindow.note"), 10);
@@ -83,7 +86,7 @@ public class UpdatePreferenceWindow extends Overlay<UpdatePreferenceWindow> {
         buttonBox.setSpacing(10);
         buttonBox.getChildren().addAll(enableButton, disableButton);
         GridPane.setRowIndex(buttonBox, ++rowIndex);
-        GridPane.setColumnIndex(buttonBox, 1);
+        GridPane.setColumnSpan(buttonBox, 2);
         GridPane.setMargin(buttonBox, new Insets(15, 0, 0, 0));
         gridPane.getChildren().add(buttonBox);
 
