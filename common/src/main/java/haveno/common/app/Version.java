@@ -49,6 +49,23 @@ public class Version {
         return getSubVersion(version, 2);
     }
 
+    private static int getPatchSuffixRank(String version) {
+        final String[] split = version.split("\\.");
+        checkArgument(split.length == 3, "Version number must be in semantic version format (contain 2 '.'). version=" + version);
+        String patch = split[2];
+        int i = 0;
+        while (i < patch.length() && Character.isDigit(patch.charAt(i))) {
+            i++;
+        }
+        if (i < patch.length()) {
+            char c = Character.toLowerCase(patch.charAt(i));
+            if (c >= 'a' && c <= 'z') {
+                return (c - 'a') + 1;
+            }
+        }
+        return 0;
+    }
+
     public static boolean isNewVersion(String newVersion) {
         return isNewVersion(newVersion, VERSION);
     }
@@ -69,7 +86,7 @@ public class Version {
         else if (getPatchVersion(newVersion) < getPatchVersion(currentVersion))
             return false;
         else
-            return false;
+            return getPatchSuffixRank(newVersion) > getPatchSuffixRank(currentVersion);
     }
 
     public static int compare(String version1, String version2) {
@@ -87,14 +104,23 @@ public class Version {
             return 1;
         else if (getPatchVersion(version1) < getPatchVersion(version2))
             return -1;
-        else
-            return 0;
+        else {
+            int s1 = getPatchSuffixRank(version1);
+            int s2 = getPatchSuffixRank(version2);
+            return Integer.compare(s1, s2);
+        }
     }
 
     private static int getSubVersion(String version, int index) {
         final String[] split = version.split("\\.");
         checkArgument(split.length == 3, "Version number must be in semantic version format (contain 2 '.'). version=" + version);
-        return Integer.parseInt(split[index]);
+        String token = split[index];
+        int i = 0;
+        while (i < token.length() && Character.isDigit(token.charAt(i))) {
+            i++;
+        }
+        String digits = token.substring(0, i);
+        return Integer.parseInt(digits);
     }
 
     // The version no. for the objects sent over the network. A change will break the serialization of old objects.

@@ -738,19 +738,7 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
     }
 
     public void setUseSoundForNotifications(boolean useSoundForNotifications) {
-        prefPayload.setUseSoundForNotifications(useSoundForNotifications);
-        requestPersistence();
-    }
-
-    private static final String AUTO_UPDATE_KEY = "auto_update_enabled";
-
-    public void setAutoCheckForUpdates(boolean autoCheckForUpdates) {
-        prefPayload.getDontShowAgainMap().put(AUTO_UPDATE_KEY, autoCheckForUpdates);
-        requestPersistence();
-    }
-
-    public boolean isAutoCheckForUpdates() {
-        return prefPayload.getDontShowAgainMap().getOrDefault(AUTO_UPDATE_KEY, false);
+        this.useSoundForNotificationsProperty.set(useSoundForNotifications);
     }
 
     public void setTakeOfferSelectedPaymentAccountId(String value) {
@@ -787,6 +775,21 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
         prefPayload.setNotifyOnPreRelease(value);
         requestPersistence();
     }
+
+    private static final String AUTO_UPDATE_KEY = "auto_update_enabled";
+
+     public void setAutoCheckForUpdates(boolean autoCheckForUpdates) {
+         prefPayload.getDontShowAgainMap().put(AUTO_UPDATE_KEY, autoCheckForUpdates);
+         requestPersistence();
+     }
+
+     public boolean isAutoCheckForUpdates() {
+         return prefPayload.getDontShowAgainMap().getOrDefault(AUTO_UPDATE_KEY, true);
+     }
+
+     public boolean hasAutoCheckForUpdatesPreference() {
+         return prefPayload.getDontShowAgainMap().containsKey(AUTO_UPDATE_KEY);
+     }
 
     public void setXmrNodeSettings(XmrNodeSettings settings) {
         prefPayload.setXmrNodeSettings(settings);

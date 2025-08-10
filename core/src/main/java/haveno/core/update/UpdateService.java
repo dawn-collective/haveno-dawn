@@ -60,16 +60,14 @@ public class UpdateService {
      * If this is the first run, show the preference dialog first.
      */
     public void checkForUpdatesIfEnabled() {
-        // Check if this is the first run by looking if auto-update preference has been set
         if (!hasShownFirstRunDialog && !hasAutoUpdatePreferenceBeenSet()) {
             log.info("First run detected, showing update preference dialog");
             hasShownFirstRunDialog = true;
             if (firstRunHandler != null) {
                 UserThread.execute(() -> firstRunHandler.accept(""));
             }
-            return;
         }
-        
+
         if (preferences.isAutoCheckForUpdates()) {
             log.info("Auto-update check is enabled, checking for updates");
             checkForUpdates();
@@ -101,8 +99,6 @@ public class UpdateService {
     }
     
     private boolean hasAutoUpdatePreferenceBeenSet() {
-        return preferences.getDontShowAgainMap().size() > 0 || 
-               !preferences.getTraditionalCurrencies().isEmpty() ||
-               !preferences.getCryptoCurrencies().isEmpty();
+        return preferences.hasAutoCheckForUpdatesPreference();
     }
 }

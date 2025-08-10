@@ -35,8 +35,9 @@
  @Singleton
  public class UpdateChecker extends HttpClientProvider {
      
-     private static final String GITHUB_RELEASES_URL = "https://api.github.com/repos/dawn-collective/haveno-dawn/releases";
-     private static final String ACCEPT_HEADER = "application/vnd.github+json";
+      private static final String GITHUB_RELEASES_URL = "https://api.github.com/repos/dawn-collective/haveno-dawn/releases";
+      private static final String ACCEPT_HEADER_VALUE = "application/vnd.github+json";
+      private static final String ACCEPT_HEADER_KEY = "Accept";
      
      @Inject
      public UpdateChecker(HttpClient httpClient) {
@@ -53,10 +54,10 @@
          UserThread.runAfterRandomDelay(() -> {
              try {
                  log.info("Checking for updates...");
-                 String response = httpClient.get("", ACCEPT_HEADER, ACCEPT_HEADER);
+                  String response = httpClient.get("", ACCEPT_HEADER_KEY, ACCEPT_HEADER_VALUE);
                  String latestVersion = parseLatestStableVersion(response);
                  
-                 if (latestVersion != null && isNewerVersion(latestVersion, Version.VERSION)) {
+                 if (latestVersion != null && Version.isNewVersion(latestVersion, Version.VERSION)) {
                      log.info("New version available: {} (current: {})", latestVersion, Version.VERSION);
                      UserThread.execute(() -> onSuccess.accept(latestVersion));
                  } else {
@@ -71,25 +72,6 @@
          }, 1, 5); // Random 1-5 seconds delay
      }
      
-     /**
-      * Compare two version strings with optional trailing letter.
-      */
-     private static boolean isNewerVersion(String v1, String v2) {
-        java.util.regex.Pattern p = java.util.regex.Pattern.compile("([0-9]+)\\.([0-9]+)\\.([0-9]+)([a-z]?)");
-        java.util.regex.Matcher m1 = p.matcher(v1);
-        java.util.regex.Matcher m2 = p.matcher(v2);
-        m1.matches();
-        m2.matches();
-        for (int i = 1; i <= 3; i++) {
-            int a = Integer.parseInt(m1.group(i)), b = Integer.parseInt(m2.group(i));
-            if (a != b) return a > b;
-        }
-        String s1 = m1.group(4), s2 = m2.group(4);
-        if (s1.isEmpty()) return false;
-        if (s2.isEmpty()) return true;
-        return s1.compareTo(s2) > 0;
-    }
-
      /**
       * Parses the GitHub API response to extract the latest stable version.
       * 
