@@ -72,8 +72,8 @@ public class TradeFeedbackWindow extends Overlay<TradeFeedbackWindow> {
         GridPane.setColumnSpan(messageLabel2, 2);
         gridPane.getChildren().add(messageLabel2);
 
-        HyperlinkWithIcon matrix = addHyperlinkWithIcon(gridPane, ++rowIndex, "https://simplex.chat/contact#/?v=2-7&smp=smp%3A%2F%2Fhejn2gVIqNU6xjtGM3OwQeuk8ZEbDXVJXAlnSBJBWUA%3D%40smp16.simplex.im%2F2_TfwmTOjow1yy24X-hDHMxst7MHh7dK%23%2F%3Fv%3D1-4%26dh%3DMCowBQYDK2VuAyEA89_HDl28EmJQmo1p_oxesZ7evz5lYwTzVTK4qWjmmEU%253D%26q%3Dc%26srv%3Dp3ktngodzi6qrf7w64mmde3syuzrv57y55hxabqcq3l5p6oi7yzze6qd.onion&data=%7B%22groupLinkId%22%3A%22fO3lb4jQthjFcPetUVslww%3D%3D%22%7D",
-                "https://simplex.chat/contact#/?v=2-7&smp=smp%3A%2F%2Fhejn2gVIqNU6xjtGM3OwQeuk8ZEbDXVJXAlnSBJBWUA%3D%40smp16.simplex.im%2F2_TfwmTOjow1yy24X-hDHMxst7MHh7dK%23%2F%3Fv%3D1-4%26dh%3DMCowBQYDK2VuAyEA89_HDl28EmJQmo1p_oxesZ7evz5lYwTzVTK4qWjmmEU%253D%26q%3Dc%26srv%3Dp3ktngodzi6qrf7w64mmde3syuzrv57y55hxabqcq3l5p6oi7yzze6qd.onion&data=%7B%22groupLinkId%22%3A%22fO3lb4jQthjFcPetUVslww%3D%3D%22%7D", 40);
+        HyperlinkWithIcon matrix = addHyperlinkWithIcon(gridPane, ++rowIndex, "https://smp8.simplex.im/g#GtV1d5nAkJ3GGu9AeQidxVC0qIeRDCwpftPOx55_35k",
+                "https://smp8.simplex.im/g#GtV1d5nAkJ3GGu9AeQidxVC0qIeRDCwpftPOx55_35k", 40);
         GridPane.setMargin(matrix, new Insets(-6, 0, 10, 0));
 
         AutoTooltipLabel messageLabel3 = new AutoTooltipLabel(Res.get("tradeFeedbackWindow.msg.part3"));
