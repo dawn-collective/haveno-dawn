@@ -4,8 +4,7 @@
     
   ![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/dawn-collective/haveno-dawn/build.yml?branch=master)
   [![GitHub issues](https://img.shields.io/github/issues-search/dawn-collective/haveno-dawn?color=%23fef2c0&label=Open%20issues&query=is%3Aopen+is%3Aissue)](https://github.com/dawn-collective/haveno-dawn/issues?q=is%3Aopen+is%3Aissue)
-  [![SimpleX Group](https://img.shields.io/badge/SimpleX%20Group-blue)](https://smp8.simplex.im/g#GtV1d5nAkJ3GGu9AeQidxVC0qIeRDCwpftPOx55_35k
-  )
+  [![SimpleX Group](https://img.shields.io/badge/SimpleX%20Group-blue)](https://smp8.simplex.im/g#GtV1d5nAkJ3GGu9AeQidxVC0qIeRDCwpftPOx55_35k)
 </div>
 
 ## About Dawnswap
@@ -38,9 +37,15 @@ Dawnswap can be installed by [downloading the latest release](https://github.com
 
 You can also compile your own binaries [following these instructions](https://github.com/dawn-collective/haveno-dawn/blob/master/docs/installing.md).
 
-## Support
+## Get in touch
 
-If you encounter any bug related to our network or our customization, please open an issue.
+Dawn-collective uses SimpleX for communications. You can [join our group using this link](https://smp8.simplex.im/g#GtV1d5nAkJ3GGu9AeQidxVC0qIeRDCwpftPOx55_35k).
+
+Because SimpleX group links belong to accounts rather than the group itself, a link may stop working if its account goes offline or is deleted. For that reason, we've setup backup links that will reach the same group:
+- [SimpleX backup link 1](https://smp12.simplex.im/g#Gd8PkdGDrr6ZUGWIhmyYgDmF8ToCYmlZONW2CpBCpyI)
+- [SimpleX backup link 2](https://smp11.simplex.im/g#lvA3kkxS8pljt0AY1ycSIG8LvvwIKekLUONyAXHTG8U)
+
+If you encounter any technical bug related to our network or our customization, please open an issue.
 
 For donations, please [donate to the Haveno project maintainers directly](https://github.com/haveno-dex/haveno?tab=readme-ov-file#support). If you really want to donate to Dawnswap directly, get in touch.
 
@@ -48,6 +53,7 @@ For donations, please [donate to the Haveno project maintainers directly](https:
 
 Save our PGP public key to always be able to check any signed release / data or important communication is authentic and from us.
 
+```
 -----BEGIN PGP PUBLIC KEY BLOCK-----
 
 mDMEaEL5cxYJKwYBBAHaRw8BAQdArx90QFXzvm7IM4hoXo74TTchGeMD6kOULx7X
@@ -71,5 +77,6 @@ q/v0Ix+zEjHYdYCdnJ1Jp/3yO2KB4siPaqkK
 =vkpV
 
 -----END PGP PUBLIC KEY BLOCK-----
+```
 
 PGP fingerprint: D8B3 7AB7 E252 4B64 6CE7 EA2B CBFA FAA7 1218 AAA2
