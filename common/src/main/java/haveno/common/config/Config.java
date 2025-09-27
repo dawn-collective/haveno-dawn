@@ -505,14 +505,14 @@ public class Config {
                 parser.accepts(MSG_THROTTLE_PER_SEC, "Message throttle per sec for connection class")
                         .withRequiredArg()
                         .ofType(int.class)
-                        // With PERMITTED_MESSAGE_SIZE of 200kb results in bandwidth of 40MB/sec or 5 mbit/sec
+                        // With PERMITTED_MESSAGE_SIZE of 1mb results in bandwidth of 200MB/sec or 25 mbit/sec
                         .defaultsTo(200);
 
         ArgumentAcceptingOptionSpec<Integer> msgThrottlePer10SecOpt =
                 parser.accepts(MSG_THROTTLE_PER_10_SEC, "Message throttle per 10 sec for connection class")
                         .withRequiredArg()
                         .ofType(int.class)
-                        // With PERMITTED_MESSAGE_SIZE of 200kb results in bandwidth of 20MB/sec or 2.5 mbit/sec
+                        // With PERMITTED_MESSAGE_SIZE of 1mb results in bandwidth of 100MB/sec or 12.5 mbit/sec
                         .defaultsTo(1000);
 
         ArgumentAcceptingOptionSpec<Integer> sendMsgThrottleTriggerOpt =
