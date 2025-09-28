@@ -105,12 +105,12 @@ jobs:
       - name: Set Version Unix
         if: runner.os != 'Windows'
         run: |
-          export VERSION=$(ls desktop/build/temp-*/binaries/desktop-*.jar.SHA-256 | grep -Eo 'desktop-[0-9]+\.[0-9]+\.[0-9]+[a-zA-Z-]*' | sed 's/desktop-//')
+          export VERSION=$(ls desktop/build/temp-*/binaries/desktop-*.jar.SHA-256 | grep -Eo 'desktop-[0-9]+\.[0-9]+\.[0-9]+[a-zA-Z-]*' | sed 's/desktop-//' | sed 's/-SNAPSHOT//')
           echo "VERSION=$VERSION" >> $GITHUB_ENV
       - name: Set Version Windows
         if: runner.os == 'Windows'
         run: |
-          $VERSION = (Get-ChildItem -Path desktop\build\temp-*/binaries\desktop-*.jar.SHA-256).Name -replace 'desktop-', '' -replace '(-[^-]*)?\..*', ''
+          $VERSION = (Get-ChildItem -Path desktop\build\temp-*/binaries\desktop-*.jar.SHA-256).Name -replace 'desktop-', '' -replace '\.jar\.SHA-256', '' -replace '-SNAPSHOT', ''
           "VERSION=$VERSION" | Out-File -FilePath $env:GITHUB_ENV -Append
         shell: powershell
 
@@ -213,11 +213,11 @@ jobs:
             ${{ github.workspace }}/haveno-dawn-v${{ env.VERSION }}-linux-aarch64-SNAPSHOT-all.jar.SHA-256
 
             # macOS x86_64
-            ${{ github.workspace }}/release-macos-x86_64/haveno-v${{ env.VERSION }}-macos-x86_64-installer.dmg
+            ${{ github.workspace }}/release-macos-x86_64/haveno-dawn-v${{ env.VERSION }}-macos-x86_64-installer.dmg
             ${{ github.workspace }}/haveno-dawn-v${{ env.VERSION }}-macos-x86_64-SNAPSHOT-all.jar.SHA-256
 
             # macOS aarch64
-            ${{ github.workspace }}/release-macos-aarch64/haveno-v${{ env.VERSION }}-macos-aarch64-installer.dmg
+            ${{ github.workspace }}/release-macos-aarch64/haveno-dawn-v${{ env.VERSION }}-macos-aarch64-installer.dmg
             ${{ github.workspace }}/haveno-dawn-v${{ env.VERSION }}-macos-aarch64-SNAPSHOT-all.jar.SHA-256
 
             # Windows
