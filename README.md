@@ -26,7 +26,9 @@ Haveno is an open-source, decentralized exchange platform built around Monero as
 - Minimum deposit percentage reduced to 5% (default: 15%)
 - Maker fee is 0.1% and taker fee 0.5% to cover systems cost and maintain a self-sustaining network
 - Custom installation paths for side-by-side use with other Haveno based networks
+- Automatic update detection
 - Arbitrators 24/7 available for timely dispute resolution reduced from 6 days to 3 days
+- Increased attachment max file size for disputes from 200kb to 1mb
 - Non-Custodial: Users maintain control over their funds
 - Privacy-Focused: Utilizes Monero and Tor for secure transactions
 - Reliable decentralized infrastructure for maximum availability
