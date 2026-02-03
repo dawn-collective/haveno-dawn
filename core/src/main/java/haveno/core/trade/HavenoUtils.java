@@ -99,8 +99,8 @@ public class HavenoUtils {
     public static final double PENALTY_FEE_PCT = 0.25; // charge 25% of security deposit for penalty
     private static final double MAKER_FEE_PCT_CRYPTO = 0.000;
     private static final double TAKER_FEE_PCT_CRYPTO = 0.004;
-    private static final double MAKER_FEE_PCT_TRADITIONAL = 0.075;
-    private static final double TAKER_FEE_PCT_TRADITIONAL = 0.075;
+    private static final double MAKER_FEE_PCT_TRADITIONAL = 0.000;
+    private static final double TAKER_FEE_PCT_TRADITIONAL = 0.004;
     private static final double MAKER_FEE_FOR_TAKER_WITHOUT_DEPOSIT_PCT_CRYPTO = MAKER_FEE_PCT_CRYPTO + TAKER_FEE_PCT_CRYPTO; // can customize maker's fee when no deposit from taker
     private static final double MAKER_FEE_FOR_TAKER_WITHOUT_DEPOSIT_PCT_TRADITIONAL = MAKER_FEE_PCT_TRADITIONAL + TAKER_FEE_PCT_TRADITIONAL;
     public static final double MINER_FEE_TOLERANCE_FACTOR = 5.0; // miner fees must be within 5x of each other
