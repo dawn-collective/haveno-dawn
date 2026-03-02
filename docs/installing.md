@@ -20,10 +20,22 @@ On all platforms, install Java JDK 21:
 
 ```
 curl -s "https://get.sdkman.io" | bash
-sdk install java 21.0.2.fx-librca
+sdk install java 21.0.9.fx-librca
 ```
 
 Restart the terminal for the changes to take effect.
+
+## Install dependencies using Nix
+
+Alternatively, dependencies can be installed automatically using [NixOS](https://nixos.org) or [Nix](https://nixos.org/download) on any platform:
+
+```
+git clone https://github.com/haveno-dex/haveno.git
+cd haveno
+nix-shell
+```
+
+*Using Nix, there is no need to install Java dependencies, because they are managed by the shell.nix file. Build and run haveno in nix-shell terminal.*
 
 ## Build Dawnswap
 
@@ -41,7 +53,7 @@ make
 If you are updating from a previous version, run from the root of the repository:
 
 ```
-git checkout v1.2.2
+git checkout v1.2.3
 git pull
 make clean && make
 ```
