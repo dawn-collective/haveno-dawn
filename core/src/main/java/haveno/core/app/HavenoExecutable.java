@@ -72,7 +72,6 @@ import lombok.extern.slf4j.Slf4j;
 import javax.annotation.Nullable;
 import java.io.Console;
 import java.util.HashSet;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -85,7 +84,7 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
 
     // TODO: regular expression is used to parse application name for the flatpak manifest, a more stable approach would be nice
     // Don't edit the next line unless you're only editing in between the quotes.
-    public static final String DEFAULT_APP_NAME = "Haveno";
+    public static final String DEFAULT_APP_NAME = "Haveno-dawn";
 
     public static final int EXIT_SUCCESS = 0;
     public static final int EXIT_FAILURE = 1;
@@ -101,14 +100,9 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
     protected AppModule module;
     protected Config config;
     @Getter
-    protected volatile boolean isShutDownStarted;
-    private final Object shutdownLock = new Object();
-    private final List<ResultHandler> shutdownResultHandlers = new ArrayList<>();
-    private boolean isShutdownComplete;
-    private boolean systemExitRequested;
+    protected boolean isShutDownStarted;
     private boolean isReadOnly;
     private Thread keepRunningThread;
-    private final Object keepRunningLock = new Object();
     private AtomicInteger keepRunningResult = new AtomicInteger(EXIT_SUCCESS);
     private Runnable shutdownCompletedHandler;
 
@@ -173,7 +167,6 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
     protected void onApplicationLaunched() {
         configUserThread();
         CommonSetup.printSystemLoadPeriodically(10);
-        CommonSetup.warnOnHighMemoryUsagePeriodically(10);
         // As the handler method might be overwritten by subclasses and they use the application as handler
         // we need to setup the handler after the application is created.
         CommonSetup.setupUncaughtExceptionHandler(this);
@@ -197,7 +190,6 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
         // Attempt to login, subclasses should implement interactive login and or rpc login.
         CompletableFuture<Boolean> loginFuture = loginAccount();
         loginFuture.whenComplete((result, throwable) -> {
-            if (isShutDownStarted || keepRunningResult.get() == EXIT_RESTART) return;
             if (throwable != null) {
                 log.error("Error logging in to account", throwable);
                 shutDownNoPersist(null, false);
@@ -205,22 +197,15 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
             }
             try {
                 if (!isReadOnly && loginFuture.get()) {
-                    readAllPersisted(this::startApplicationUnlessRestarting);
+                    readAllPersisted(this::startApplication);
                 } else {
                     log.warn("Running application in readonly mode");
-                    startApplicationUnlessRestarting();
+                    startApplication();
                 }
             } catch (InterruptedException | ExecutionException e) {
                 log.error("An error occurred: {}\n", e.getMessage(), e);
             }
         });
-    }
-
-    // a restore or delete during login requests a restart, so the application must not start against the changed data dir
-    private void startApplicationUnlessRestarting() {
-        if (isShutDownStarted) log.info("Shutdown requested during startup, not starting the application");
-        else if (keepRunningResult.get() == EXIT_RESTART) log.info("Restart requested during login, not starting the application");
-        else startApplication();
     }
 
     /**
@@ -234,10 +219,8 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
         this.isReadOnly = true;
         if (restart) {
             shutdownCompletedHandler = onShutdown;
-            synchronized (keepRunningLock) {
-                keepRunningResult.set(EXIT_RESTART);
-                if (keepRunningThread != null) keepRunningThread.interrupt(); // else keepRunning() returns the pending restart
-            }
+            keepRunningResult.set(EXIT_RESTART);
+            keepRunningThread.interrupt();
         } else {
             gracefulShutDown(() -> {
                 log.info("Shutdown without persisting");
@@ -347,30 +330,27 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
     public void gracefulShutDown(ResultHandler onShutdown, boolean systemExit) {
         log.info("Starting graceful shut down of {}", getClass().getSimpleName());
 
-        // consume shutdownCompletedHandler so it runs once even when repeated requests join
+        // ignore if shut down started
+        if (isShutDownStarted) {
+            log.info("Ignoring call to gracefulShutDown, already started");
+            return;
+        }
+        isShutDownStarted = true;
+
         ResultHandler resultHandler;
-        boolean exitCompletedShutdown;
-        synchronized (shutdownLock) {
-            systemExitRequested |= systemExit;
-            exitCompletedShutdown = isShutdownComplete && systemExit; // a completed shutdown cannot exit anymore
-            Runnable completedHandler = shutdownCompletedHandler;
-            shutdownCompletedHandler = null;
-            resultHandler = completedHandler == null ? onShutdown : () -> {
-                completedHandler.run();
+        if (shutdownCompletedHandler != null) {
+            resultHandler = () -> {
+                shutdownCompletedHandler.run();
                 onShutdown.handleResult();
             };
-        }
-
-        // repeated requests join the shutdown in progress and get notified on completion
-        if (!beginGracefulShutDown(resultHandler)) {
-            if (exitCompletedShutdown) CommonSetup.exitAfter(EXIT_SUCCESS, 100, TimeUnit.MILLISECONDS);
-            return;
+        } else {
+            resultHandler = onShutdown;
         }
 
         if (injector == null) {
             log.info("Shut down called before injector was created");
-            completeShutdown(EXIT_SUCCESS);
-            return;
+            resultHandler.handleResult();
+            System.exit(EXIT_SUCCESS);
         }
 
         try {
@@ -405,7 +385,7 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
                         // done shutting down
                         log.info("Graceful shutdown completed. Exiting now.");
                         module.close(injector);
-                        completeShutdown(EXIT_SUCCESS);
+                        completeShutdown(resultHandler, EXIT_SUCCESS, systemExit);
                     });
                 });
 
@@ -420,81 +400,23 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
             });
         } catch (Throwable t) {
             log.error("App shutdown failed with exception: {}\n", t.getMessage(), t);
-            completeShutdown(EXIT_FAILURE);
+            completeShutdown(resultHandler, EXIT_FAILURE, systemExit);
         }
     }
 
-    // Registers the caller's handler and returns whether the caller must run the shutdown routine.
-    protected boolean beginGracefulShutDown(ResultHandler resultHandler) {
-        synchronized (shutdownLock) {
-            if (!isShutdownComplete) {
-                shutdownResultHandlers.add(resultHandler);
-                if (isShutDownStarted) {
-                    log.info("Joining graceful shutdown already in progress");
-                    return false;
-                }
-
-                isShutDownStarted = true;
-                return true;
-            }
-        }
-
-        notifyShutdownResultHandler(resultHandler);
-        return false;
-    }
-
-    protected void notifyGracefulShutDownComplete() {
-        List<ResultHandler> resultHandlers;
-        synchronized (shutdownLock) {
-            if (isShutdownComplete) {
-                return;
-            }
-
-            isShutdownComplete = true;
-            resultHandlers = List.copyOf(shutdownResultHandlers);
-            shutdownResultHandlers.clear();
-        }
-
-        resultHandlers.forEach(this::notifyShutdownResultHandler);
-    }
-
-    private void notifyShutdownResultHandler(ResultHandler resultHandler) {
-        try {
-            resultHandler.handleResult();
-        } catch (Throwable t) {
-            log.error("Shutdown completion handler failed", t);
-        }
-    }
-
-    // Used by subclasses with their own shutdown routine to notify handlers and schedule the exit.
-    protected void completeShutDown(int status, long delay, TimeUnit timeUnit) {
-        try {
-            notifyGracefulShutDownComplete();
-        } finally {
-            CommonSetup.exitAfter(status, delay, timeUnit);
-        }
-    }
-
-    private void completeShutdown(int exitCode) {
+    private void completeShutdown(ResultHandler resultHandler, int exitCode, boolean systemExit) {
         if (!isReadOnly) {
             // If user tried to downgrade we do not write the persistable data to avoid data corruption
             PersistenceManager.flushAllDataToDiskAtShutdown(() -> {
                 log.info("Graceful shutdown flushed persistence. Exiting now.");
-                notifyGracefulShutDownComplete();
-                if (isSystemExitRequested())
-                    CommonSetup.exitAfter(exitCode, 100, TimeUnit.MILLISECONDS);
+                resultHandler.handleResult();
+                if (systemExit)
+                    UserThread.runAfter(() -> System.exit(exitCode), 1);
             });
         } else {
-            notifyGracefulShutDownComplete();
-            if (isSystemExitRequested())
-                CommonSetup.exitAfter(exitCode, 100, TimeUnit.MILLISECONDS);
-        }
-    }
-
-    // read after notifying completion so exit requests which joined the shutdown are honored
-    private boolean isSystemExitRequested() {
-        synchronized (shutdownLock) {
-            return systemExitRequested;
+            resultHandler.handleResult();
+            if (systemExit)
+                UserThread.runAfter(() -> System.exit(exitCode), 1);
         }
     }
 
@@ -516,7 +438,7 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
      * @return EXIT_SUCCESS to initiate a shutdown, EXIT_RESTART to initiate an in process restart.
      */
     protected int keepRunning() {
-        Thread thread = new Thread(() -> {
+        keepRunningThread = new Thread(() -> {
             ConsoleInput reader = new ConsoleInput(Integer.MAX_VALUE, Integer.MAX_VALUE, TimeUnit.MILLISECONDS);
             while (true) {
                 Console console = System.console();
@@ -543,11 +465,7 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
             }
         });
 
-        synchronized (keepRunningLock) {
-            if (keepRunningResult.get() == EXIT_RESTART) return EXIT_RESTART; // requested before the thread existed, e.g. by a restore before login
-            keepRunningThread = thread;
-            keepRunningThread.start();
-        }
+        keepRunningThread.start();
         try {
             keepRunningThread.join();
         } catch (InterruptedException ie) {

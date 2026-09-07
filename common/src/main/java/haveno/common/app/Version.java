@@ -32,7 +32,7 @@ public class Version {
     // 1st digit: Mandatory protocol or consensus changes from upstream.
     // 2nd digit: Non-mandatory updates, patches, or minor improvements from upstream.
     // 3rd digit: Network-specific builds. This is reserved for forks and is never set by upstream.
-    public static final String VERSION = "1.8.0";
+    public static final String VERSION = "1.6.0";
 
     /**
      * Holds a list of the tagged resource files for optimizing the getData requests.
@@ -130,7 +130,6 @@ public class Version {
     // Version = 0.0.1 -> TRADE_PROTOCOL_VERSION = 1
     // Version = 1.0.19 -> TRADE_PROTOCOL_VERSION = 2
     // Version = 1.2.0 -> TRADE_PROTOCOL_VERSION = 3
-    // Do not change trade fees and bump the version in the same release; separate them (bump first so offers re-sign, change fees later so they grandfather) to avoid cancelling all offers.
     public static final int TRADE_PROTOCOL_VERSION = 3;
     private static String p2pMessageVersion;
 

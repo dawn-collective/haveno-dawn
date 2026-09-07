@@ -4,7 +4,7 @@ import java.time.LocalDateTime
 import java.util.regex.Pattern
 
 task jpackageSanityChecks {
-    description = 'Interactive sanity checks on the version of the code that will be packaged'
+    description 'Interactive sanity checks on the version of the code that will be packaged'
 
     doLast {
         if (!System.getenv("CI")) {
@@ -27,12 +27,7 @@ task jpackageSanityChecks {
                 ant.fail('Aborting')
             }
 
-            // Check JVM version.
-            def requiredJavaVersion = rootProject.ext.havenoJavaVersion
-            def runningJavaVersion = JavaVersion.current().majorVersion.toInteger()
-            if (runningJavaVersion < requiredJavaVersion) {
-                ant.fail("Java ${requiredJavaVersion} or newer is required to package Haveno, but ${JavaVersion.current()} is active.")
-            }
+            // TODO Evtl check programmatically in gradle (i.e. fail if below v11)
             executeCmd("java --version")
             ant.input(message: "Above you see the installed java version, which will be used to compile and build Haveno.\n" +
                     "Is this java version ok for that? (y=continue, n=abort)",
@@ -51,15 +46,15 @@ task jpackageSanityChecks {
 }
 
 task getJavaBinariesDownloadURLs {
-    description = 'Find out which JDK will be used for jpackage and prepare to download it'
-    dependsOn('jpackageSanityChecks')
+    description 'Find out which JDK will be used for jpackage and prepare to download it'
+    dependsOn 'jpackageSanityChecks'
 
     doLast {
         // The build directory will be deleted next time the clean task runs
         // Therefore, we can use it to store any temp files (separate JDK for jpackage, etc) and resulting build artefacts
         // We create a temp folder in the build directory which holds all jpackage-related artefacts (not just the final installers)
         String tempRootDirName = 'temp-' + LocalDateTime.now().format('yyyy.MM.dd-HHmmssSSS')
-        File tempRootDir = layout.buildDirectory.dir(tempRootDirName).get().asFile
+        File tempRootDir = new File(project.buildDir, tempRootDirName)
         tempRootDir.mkdirs()
         ext.tempRootDir = tempRootDir
         println "Created temp root folder " + tempRootDir
@@ -127,8 +122,8 @@ task getJavaBinariesDownloadURLs {
 }
 
 task retrieveAndExtractJavaBinaries {
-    description = 'Retrieve necessary Java binaries and extract them'
-    dependsOn('getJavaBinariesDownloadURLs')
+    description 'Retrieve necessary Java binaries and extract them'
+    dependsOn 'getJavaBinariesDownloadURLs'
 
     doLast {
         File tempRootDir = getJavaBinariesDownloadURLs.property("tempRootDir") as File
@@ -196,12 +191,12 @@ task retrieveAndExtractJavaBinaries {
 }
 
 task packageInstallers {
-    description = 'Call jpackage to prepare platform-specific binaries for this platform'
-    dependsOn('retrieveAndExtractJavaBinaries')
+    description 'Call jpackage to prepare platform-specific binaries for this platform'
+    dependsOn 'retrieveAndExtractJavaBinaries'
     // Clean all previous artifacts and create a fresh shadowJar for the installers
-    dependsOn(rootProject.clean)
-    dependsOn(':core:havenoDeps')
-    dependsOn(':desktop:shadowJar')
+    dependsOn rootProject.clean
+    dependsOn ':core:havenoDeps'
+    dependsOn ':desktop:shadowJar'
 
     doLast {
         String jPackageFilePath = retrieveAndExtractJavaBinaries.property('jpackageFilePath')
@@ -217,13 +212,13 @@ task packageInstallers {
         // However, the fat jar is the only one we need
         // Therefore, this location should point to a folder that ONLY contains the fat jar
         // If later we will need to include other non-jar resources, we can do that by adding --resource-dir to the jpackage opts
-        String fatJarFolderPath = "${project(':desktop').layout.buildDirectory.get()}/libs/fatJar"
-        String mainJarName = tasks.named('shadowJar').get().archiveFileName.get()
+        String fatJarFolderPath = "${project(':desktop').buildDir}/libs/fatJar"
+        String mainJarName = shadowJar.getArchiveFileName().get()
 
         delete(fatJarFolderPath)
         mkdir(fatJarFolderPath)
         copy {
-            from "${project(':desktop').layout.buildDirectory.get()}/libs/${mainJarName}"
+            from "${project(':desktop').buildDir}/libs/${mainJarName}"
             into fatJarFolderPath
         }
 
@@ -252,13 +247,13 @@ task packageInstallers {
         // for the release
         if (Os.isFamily(Os.FAMILY_MAC)) {
             println "Zipping jar lib for raspberry pi"
-            ant.zip(basedir: "${project(':desktop').layout.buildDirectory.get()}/app/lib",
+            ant.zip(basedir: "${project(':desktop').buildDir}/app/lib",
                     destfile: "${binariesFolderPath}/jar-lib-for-raspberry-pi-${appVersion}.zip")
         }
 
         //String appDescription = 'A decentralized monero exchange network.'
-        String appCopyright = '© 2026 Haveno'
-        String appNameAndVendor = 'Haveno'
+        String appCopyright = '© 2026Haveno'
+        String appNameAndVendor = 'Haveno-dawn'
 
         String commonOpts = new String(
                 // Generic options
@@ -276,9 +271,17 @@ task packageInstallers {
                         // Options for creating the application launcher
                         " --main-jar ${mainJarName}" +
                         " --main-class haveno.desktop.app.HavenoAppMain" +
-                        rootProject.ext.havenoDesktopJpackageOpts +
-                        " --arguments --baseCurrencyNetwork=XMR_STAGENET"
-                // Note: -Djdk.module.illegalAccess=deny breaks Guice reflection (UI won't load)
+                        " --java-options -Xss1280k" +
+                        " --java-options -XX:MaxRAM=4g" +
+                        " --java-options --add-opens=javafx.controls/com.sun.javafx.scene.control.behavior=ALL-UNNAMED" +
+                        " --java-options --add-opens=javafx.controls/com.sun.javafx.scene.control=ALL-UNNAMED" +
+                        " --java-options --add-opens=java.base/java.lang.reflect=ALL-UNNAMED" +
+                        " --java-options --add-opens=javafx.graphics/com.sun.javafx.scene=ALL-UNNAMED" +
+                        " --java-options -Djava.net.preferIPv4Stack=true" +
+                        " --arguments --baseCurrencyNetwork=XMR_MAINNET"
+                // Warning: this will cause guice reflection exceptions and lead to issues with the guice internal cache
+                // resulting in the UI not loading
+//              " --java-options -Djdk.module.illegalAccess=deny" +
         )
 
         if (Os.isFamily(Os.FAMILY_WINDOWS)) {
@@ -306,7 +309,7 @@ task packageInstallers {
                     " --icon ${project(':desktop').projectDir}/package/linux/icon.png" +
                             // This defines the first part of the resulting packages (the application name)
                             // deb requires lowercase letters, therefore the application name is written in lowercase
-                            " --linux-package-name haveno" +
+                            " --linux-package-name haveno-dawn" +
 
                             // This represents the linux package version (revision)
                             // By convention, this is part of the deb/rpm package names, in addition to the software version
@@ -337,17 +340,14 @@ task packageInstallers {
             )
 
             // Download AppImageTool
-            String AppImageToolVersion = "1.9.1"
             Map AppImageToolBinaries = [
-                    'linux'                 : "https://github.com/AppImage/appimagetool/releases/download/${AppImageToolVersion}/appimagetool-x86_64.AppImage",
-                    'linux-sha256'          : 'ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0',
-                    'linux-aarch64'         : "https://github.com/AppImage/appimagetool/releases/download/${AppImageToolVersion}/appimagetool-aarch64.AppImage",
-                    'linux-aarch64-sha256'  : 'f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158',
+                    'linux'                 : "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage",
+                    'linux-aarch64'         : "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-aarch64.AppImage",
             ]
 
             String osKey = getJavaBinariesDownloadURLs.property('osKey')
 
-            File appDir = new File("${jpackageTempDir}/Haveno")
+            File appDir = new File(jpackageTempDir, appNameAndVendor)
             File templateAppDir = new File("${project(':desktop').projectDir}/package/linux/Haveno.AppDir")
             File jpackDir = appDir
 
@@ -362,15 +362,6 @@ task packageInstallers {
                 ant.get(src: AppImageToolBinaries[osKey], dest: AppImageToolBinary)
                 println 'Download saved to ' + jpackageTempDir
 
-                // Verify the downloaded appimagetool
-                println 'Verifying checksum for downloaded appimagetool ...'
-                ant.appImageToolHash = AppImageToolBinaries[osKey + '-sha256']
-                ant.checksum(file: AppImageToolBinary, algorithm: 'SHA-256', property: '${appImageToolHash}', verifyProperty: 'appImageToolHashMatches')
-                if (ant.properties['appImageToolHashMatches'] != 'true') {
-                    ant.fail('Checksum mismatch: Downloaded appimagetool binary has a different checksum than expected')
-                }
-                println 'Checksum verified'
-
                 project.exec {
                     commandLine('chmod', '+x', AppImageToolBinary)
                 }
@@ -383,11 +374,11 @@ task packageInstallers {
 
                 project.exec {
                     workingDir appDir
-                    commandLine 'ln', '-s', 'bin/Haveno', 'AppRun'
+                    commandLine 'ln', '-s', "bin/${appNameAndVendor}", 'AppRun'
                 }
 
                 project.exec {
-                    commandLine "${AppImageToolBinary}", appDir, "${binariesFolderPath}/haveno_${appVersion}.AppImage"
+                    commandLine "${AppImageToolBinary}", appDir, "${binariesFolderPath}/${appNameAndVendor.toLowerCase()}_${appVersion}.AppImage"
                 }
             } else {
                 println "Your platform does not support AppImageTool ${AppImageToolVersion}"
@@ -406,11 +397,11 @@ task packageInstallers {
 
 
             // Define Flatpak-related properties
-            String flatpakManifestFile = 'package/linux/exchange.haveno.Haveno.yml'
+            String flatpakManifestFile = 'package/linux/exchange.haveno.Haveno-dawn.yml'
             String linuxDir = 'package/linux'
             String flatpakOutputDir = 'package/linux/build'
             String flatpakExportDir = "${binariesFolderPath}/fpexport"
-            String flatpakBundleFile = "${binariesFolderPath}/haveno.flatpak"
+            String flatpakBundleFile = "${binariesFolderPath}/haveno-dawn.flatpak"
 
             // Read the default app name from the HavenoExecutable.java file
             def filer = file('../core/src/main/java/haveno/core/app/HavenoExecutable.java')
@@ -426,9 +417,9 @@ task packageInstallers {
             // Copy the manifest to a new tmp one in the same place
             // and add a --filesystem=.local/share/${name} to the flatpak manifest
             def manifest = file(flatpakManifestFile)
-            def newManifest = file('exchange.haveno.Haveno.yaml')
-            newManifest.write(manifest.text.replace("- --share=network", "- --share=network\n  - --filesystem=~/.local/share/${defaultAppName}:create"))
-            flatpakManifestFile = 'exchange.haveno.Haveno.yaml'
+            def newManifest = file('exchange.haveno.Haveno-dawn.yaml')
+            newManifest.write(manifest.text.replace("- --share=network", "- --share=network\n  - --filesystem=~/.local/share/${appNameAndVendor}:create"))
+            flatpakManifestFile = 'exchange.haveno.Haveno-dawn.yaml'
 
             // Command to build the Flatpak
             exec {
@@ -442,7 +433,7 @@ task packageInstallers {
 
             // Command to create the Flatpak bundle
             exec {
-                commandLine 'flatpak', 'build-bundle', flatpakExportDir, flatpakBundleFile, 'exchange.haveno.Haveno', '--runtime-repo=https://flathub.org/repo/flathub.flatpakrepo'
+                commandLine 'flatpak', 'build-bundle', flatpakExportDir, flatpakBundleFile, 'exchange.haveno.Haveno-dawn', '--runtime-repo=https://flathub.org/repo/flathub.flatpakrepo'
             }
 
             // delete the flatpak build directory
