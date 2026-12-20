@@ -17,6 +17,7 @@
 
 package haveno.core.support.dispute.agent;
 
+import haveno.common.app.DawnConfig;
 import haveno.core.locale.Res;
 import lombok.extern.slf4j.Slf4j;
 
@@ -51,10 +52,6 @@ public class DisputeAgentLookupMap {
     }
 
     public static String getMatrixLinkForAgent(String onion) {
-        // when a new mediator starts or an onion address changes, mediator name won't be known until
-        // the table above is updated in the software.
-        // as a stopgap measure, replace unknown ones with a link to the Haveno team
-        String agentName = getMatrixUserName(onion).replaceAll(Res.get("shared.na"), "haveno");
-        return "https://matrix.to/#/@" + agentName + ":matrix.org";
+        return DawnConfig.SUPPORT;
     }
 }

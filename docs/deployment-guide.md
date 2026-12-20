@@ -29,7 +29,7 @@ On Linux and macOS, install Java JDK 21:
 
 ```
 curl -s "https://get.sdkman.io" | bash
-sdk install java 21.0.9.fx-librca
+sdk install java 21.0.13.1+5-librca
 ```
 
 Alternatively, on Ubuntu 22.04:
@@ -47,7 +47,7 @@ On Windows, install MSYS2 and Java JDK 21:
 
     32-bit: `pacman -S mingw-w64-i686-toolchain make mingw-w64-i686-cmake git`
 6. `curl -s "https://get.sdkman.io" | bash`
-7. `sdk install java 21.0.9.fx-librca`
+7. `sdk install java 21.0.13.1+5-librca`
 
 ## Fork and build Haveno
 
@@ -62,7 +62,7 @@ make clean && make
 
 ## Start a Monero node
 
-Seed nodes and arbitrators must use a local, unrestricted Monero node for performance and functionality.
+Arbitrators must use a local, unrestricted Monero node for performance and functionality.
 
 To run a private Monero node as a system service, customize and deploy private-stagenet.service and private-stagenet.conf.
 
@@ -77,13 +77,12 @@ You can also start the Monero node in your current terminal session by running `
 For each seed node:
 
 1. [Build the Haveno repository](#fork-and-build-haveno).
-2. [Start a local Monero node](#start-a-local-monero-node).
-3. Modify `./scripts/deployment/haveno-seednode.service` and `./scripts/deployment/haveno-seednode2.service` as needed.
-4. Copy `./scripts/deployment/haveno-seednode.service` to `/etc/systemd/system` (if you are the very first seed in a new network also copy `./scripts/deployment/haveno-seednode2.service` to `/etc/systemd/system`).
-5. Run `sudo systemctl start haveno-seednode.service` to start the seednode and also run `sudo systemctl start haveno-seednode2.service` if you are the very first seed in a new network and copied haveno-seednode2.service to your systemd folder.
-6. Run `journalctl -u haveno-seednode.service -b -f` which will print the log and show the `.onion` address of the seed node. Press `Ctrl+C` to stop printing the log and record the `.onion` address given.
-7. Add the `.onion` address to `core/src/main/resources/xmr_<network>.seednodes` along with the port specified in the haveno-seednode.service file(s) `(ex: example.onion:1002)`. Be careful to record full addresses correctly.
-8. Update all seed nodes, arbitrators, and user applications for the change to take effect.
+2. Modify `./scripts/deployment/haveno-seednode.service` and `./scripts/deployment/haveno-seednode2.service` as needed.
+3. Copy `./scripts/deployment/haveno-seednode.service` to `/etc/systemd/system` (if you are the very first seed in a new network also copy `./scripts/deployment/haveno-seednode2.service` to `/etc/systemd/system`).
+4. Run `sudo systemctl start haveno-seednode.service` to start the seednode and also run `sudo systemctl start haveno-seednode2.service` if you are the very first seed in a new network and copied haveno-seednode2.service to your systemd folder.
+5. Run `journalctl -u haveno-seednode.service -b -f` which will print the log and show the `.onion` address of the seed node. Press `Ctrl+C` to stop printing the log and record the `.onion` address given.
+6. Add the `.onion` address to `core/src/main/resources/xmr_<network>.seednodes` along with the port specified in the haveno-seednode.service file(s) `(ex: example.onion:1002)`. Be careful to record full addresses correctly.
+7. Update all seed nodes, arbitrators, and user applications for the change to take effect.
 
 ### Seed nodes with external Tor and Proof of Work (PoW)
 
@@ -110,22 +109,21 @@ Source: [Tor Project Support](https://support.torproject.org/apt/)
 For each seed node:
 
 1. [Build the Haveno repository](#fork-and-build-haveno).
-2. [Start a local Monero node](#start-a-local-monero-node).
-3. Run `sudo cat /var/lib/tor/haveno_seednode/hostname` and note down the .onion for the next step & step 10.
-4. Modify `./scripts/deployment/haveno-seednode.service` and `./scripts/deployment/haveno-seednode2.service` as needed.
-5. Copy `./scripts/deployment/haveno-seednode.service` to `/etc/systemd/system` (if you are the very first seed in a new network also copy `./scripts/deployment/haveno-seednode2.service` to `/etc/systemd/system`).
-6. Add user to tor group `sudo usermod -aG debian-tor <user>`.
+2. Run `sudo cat /var/lib/tor/haveno_seednode/hostname` and note down the .onion for the next step & step 9.
+3. Modify `./scripts/deployment/haveno-seednode.service` and `./scripts/deployment/haveno-seednode2.service` as needed.
+4. Copy `./scripts/deployment/haveno-seednode.service` to `/etc/systemd/system` (if you are the very first seed in a new network also copy `./scripts/deployment/haveno-seednode2.service` to `/etc/systemd/system`).
+5. Add user to tor group `sudo usermod -aG debian-tor <user>`.
 > [!note]
-> Replace `<user>` above with the user that will be running the seed node (step 6 above & step 4)
-7. Disconnect and reconnect SSH session or logout and back in.
-8. Run `sudo systemctl start tor`.
-9. Run `sudo systemctl start haveno-seednode` to start the seednode and also run `sudo systemctl start haveno-seednode2` if you are the very first seed in a new network and copied haveno-seednode2.service to your systemd folder.
-10. Add the `.onion` address from step 3 to `core/src/main/resources/xmr_<network>.seednodes` along with the port specified in the haveno-seednode.service file(s) `(ex: example.onion:2002)`. Be careful to record full addresses correctly.
-11. Update all seed nodes, arbitrators, and user applications for the change to take effect.
+> Replace `<user>` above with the user that will be running the seed node (step 5 above & step 3)
+6. Disconnect and reconnect SSH session or logout and back in.
+7. Run `sudo systemctl start tor`.
+8. Run `sudo systemctl start haveno-seednode` to start the seednode and also run `sudo systemctl start haveno-seednode2` if you are the very first seed in a new network and copied haveno-seednode2.service to your systemd folder.
+9. Add the `.onion` address from step 2 to `core/src/main/resources/xmr_<network>.seednodes` along with the port specified in the haveno-seednode.service file(s) `(ex: example.onion:2002)`. Be careful to record full addresses correctly.
+10. Update all seed nodes, arbitrators, and user applications for the change to take effect.
 
 Customize and deploy haveno-seednode.service to run a seed node as a system service.
 
-Each seed node requires a locally running Monero node. You can use the default port or configure it manually with `--xmrNode`, `--xmrNodeUsername`, and `--xmrNodePassword`.
+Seed nodes do not connect to a Monero node.
 
 Rebuild all seed nodes any time the list of registered seed nodes changes.
 
@@ -169,6 +167,44 @@ For each arbitrator:
 7. Go to the `Account` tab and then press `ctrl + r`. A prompt will open asking to enter the key to register the arbitrator. Enter your private key.
 
 The arbitrator is now registered and ready to accept requests for dispute resolution.
+
+If a trade's multisig wallet has extra funds, use a custom dispute award to
+allocate its full balance. Cooperative payouts and preset awards reject a
+surplus above the dust limit. The API custom award now uses the current wallet
+balance, as the desktop does; review the counterparty's remainder when a deposit
+is missing or extra funds arrived, and wait for new deposits to unlock.
+
+Daemon instances require a non-empty API password. Set `HAVENO_API_PASSWORD` to a
+strong secret before running [run-arbitrator-daemon.sh](../scripts/deployment/run-arbitrator-daemon.sh).
+
+The gRPC API binds to `127.0.0.1` by default. Use the Tor hidden service or an
+SSH tunnel for remote access. Set `--apiBindAddress` only to an interface that
+untrusted networks cannot reach, such as a container network behind a proxy.
+The API grants full wallet access, including seed export and withdrawals. Its
+password is separate from the account password.
+
+Five failed API authentication attempts in one minute temporarily block all
+authentication, including correct passwords, until an attempt expires from the
+window. The limit is shared across callers because Tor connections arrive through
+loopback. Successful calls do not consume it, and `--disableRateLimits` does not
+disable it.
+
+To publish the API over Tor, use `--apiHiddenService=true`. Bundled Tor waits until
+login so persisted bridge settings are loaded; the local API remains available to
+unlock the account. For remote unlock after a restart, also set
+`--apiHiddenServiceBeforeLogin=true`. This explicitly allows startup Tor settings
+or defaults before encrypted bridge preferences are available. The resulting Tor
+instance is shared with P2P: unlocking does not restart it to apply bridge preferences.
+The API onion address is unchanged by this option.
+
+If bridges are needed before login, supply a complete configuration through
+`--torrcFile` with owner-only file permissions. Use space-separated directives,
+including `UseBridges 1` and `Bridge <bridge line>`. The bundled parser retains only
+the last occurrence of repeated directives, so supply one `Bridge` line. Missing,
+unreadable, or unsupported configuration fails Tor startup instead of using defaults.
+Alternatively, [configure an external Tor](external-tor-usage.md) with
+`--torControlPort`; its API hidden service can start before login without the extra
+flag because its network settings are independent of encrypted preferences.
 
 > [!note]
 > * Arbitrators must use a local Monero node with unrestricted RPC in order to submit and flush transactions from the pool.
@@ -217,7 +253,8 @@ For example, if upstream Haveno is at 1.3.0, a fork may increment the third digi
 Update your fork's version number in the following locations:
 
 - [Version.java](https://github.com/haveno-dex/haveno/blob/4eb98ffdd0a40cbe75ad2e8a376cacc815959bbc/common/src/main/java/haveno/common/app/Version.java#L35): The `VERSION` constant.
-- [build.gradle](https://github.com/haveno-dex/haveno/blob/4eb98ffdd0a40cbe75ad2e8a376cacc815959bbc/build.gradle#L619): The `version` attribute under `:desktop`.
+- [gradle/libs.versions.toml](../gradle/libs.versions.toml): The `haveno-desktop` version.
+- [SeedNodeMain.java](../seednode/src/main/java/haveno/seednode/SeedNodeMain.java): The `VERSION` constant.
 - [exchange.haveno.Haveno.metainfo.xml](https://github.com/haveno-dex/haveno/blob/4eb98ffdd0a40cbe75ad2e8a376cacc815959bbc/desktop/package/linux/exchange.haveno.Haveno.metainfo.xml#L63): The `release` attribute.
 - [Info.plist](https://github.com/haveno-dex/haveno/blob/4eb98ffdd0a40cbe75ad2e8a376cacc815959bbc/desktop/package/macosx/Info.plist#L7): The `CFBundleVersion` and `CFBundleShortVersionString` attributes.
 
@@ -278,6 +315,11 @@ For mainnet, first modify [package.gradle](https://github.com/haveno-dex/haveno/
 Then follow these instructions: https://github.com/haveno-dex/haveno/blob/master/desktop/package/README.md.
 
 ## Send alerts to update the application
+
+Publish alerts from an upgraded client so they include the metadata signature.
+Upgraded clients ignore legacy alerts until they are republished; older clients
+can still read alerts published by upgraded clients. The signature binds the
+message, update flags, version, publisher key, and extra data.
 
 <b>Enable in-app update verification (one-time, forks only)</b>
 

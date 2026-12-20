@@ -35,6 +35,8 @@ import haveno.network.p2p.peers.getdata.messages.GetDataRequest;
 import haveno.network.p2p.peers.peerexchange.Peer;
 import haveno.network.p2p.seed.SeedNodeRepository;
 import haveno.network.p2p.storage.P2PDataStorage;
+import haveno.network.utils.EventThrottler;
+import haveno.network.utils.EventThrottler.ThrottleResult;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -45,6 +47,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -101,6 +104,7 @@ public class RequestDataManager implements MessageListener, ConnectionListener, 
     private final PeerManager peerManager;
     private final List<NodeAddress> seedNodeAddresses;
     private final List<ResponseListener> responseListeners = new CopyOnWriteArrayList<>();
+    private final EventThrottler retryLogThrottler = new EventThrottler(1, TimeUnit.MINUTES);
 
     // As we use Guice injection we cannot set the listener in our constructor but the P2PService calls the setListener
     // in it's constructor so we can guarantee it is not null.
@@ -121,6 +125,12 @@ public class RequestDataManager implements MessageListener, ConnectionListener, 
     // Non-seed peers already tried in the current sync cycle; exhausting all candidates ends the
     // cycle instead of looping over unreachable peers without pause (peers are not purged while offline).
     private final Set<NodeAddress> attemptedNonSeedNodes = new HashSet<>();
+    // Requests to peers outside the sync cycle, kept apart so they never count as pending sync work.
+    private final Map<NodeAddress, RequestDataHandler> targetedHandlerMap = new ConcurrentHashMap<>();
+    // A failed redundant request is not exhaustion if the current sync cycle completed and no truncated chain is unfinished.
+    private volatile int syncCycle = 0;
+    private volatile int completedSyncCycle = -1;
+    private final Set<NodeAddress> truncatedNodes = ConcurrentHashMap.newKeySet();
 
     ///////////////////////////////////////////////////////////////////////////////////////////
     // Constructor
@@ -178,6 +188,7 @@ public class RequestDataManager implements MessageListener, ConnectionListener, 
 
     public void requestPreliminaryData() {
         attemptedNonSeedNodes.clear();
+        syncCycle++;
         ArrayList<NodeAddress> nodeAddresses = new ArrayList<>(seedNodeAddresses);
         if (!nodeAddresses.isEmpty()) {
             ArrayList<NodeAddress> finalNodeAddresses = new ArrayList<>(nodeAddresses);
@@ -196,11 +207,43 @@ public class RequestDataManager implements MessageListener, ConnectionListener, 
         }
     }
 
+    // Requests data missing from our store from one peer outside the seed node sync cycle, e.g. a seed pulling payloads
+    // held only by an arbitrator. A truncated response is not repeated since later requests exclude what was received.
+    public void requestUpdateDataFrom(NodeAddress nodeAddress) {
+        if (stopped || handlerMap.containsKey(nodeAddress) || nodeAddress.equals(networkNode.getNodeAddress())) return;
+        RequestDataHandler existingHandler = targetedHandlerMap.get(nodeAddress);
+        if (existingHandler != null) {
+            if (!existingHandler.isStale()) return;
+            log.warn("We found a stale targeted data request to peer {}. We stop it and request again.", nodeAddress.getFullAddress());
+            existingHandler.cancel();
+            targetedHandlerMap.remove(nodeAddress, existingHandler);
+        }
+        RequestDataHandler requestDataHandler = new RequestDataHandler(networkNode, dataStorage, peerManager,
+                new RequestDataHandler.Listener() {
+                    @Override
+                    public void onComplete(boolean wasTruncated, int numNewItems) {
+                        targetedHandlerMap.remove(nodeAddress);
+                        if (numNewItems > 0) log.info("Received {} data items missing from our store from {}", numNewItems, nodeAddress.getFullAddress());
+                    }
+
+                    @Override
+                    public void onFault(String errorMessage, @Nullable Connection connection) {
+                        targetedHandlerMap.remove(nodeAddress);
+                        log.debug("Requesting data from {} failed: {}", nodeAddress.getFullAddress(), errorMessage);
+                    }
+                });
+        targetedHandlerMap.put(nodeAddress, requestDataHandler);
+        // a preliminary request advertises our capabilities, which a fresh connection needs before the peer transmits
+        // capability requiring payloads such as trade statistics
+        requestDataHandler.requestData(nodeAddress, true);
+    }
+
     public void requestUpdateData() {
         checkArgument(nodeAddressOfPreliminaryDataRequest.isPresent(), "nodeAddressOfPreliminaryDataRequest must be present");
         dataUpdateRequested = true;
         isPreliminaryDataRequest = false;
         attemptedNonSeedNodes.clear();
+        syncCycle++;
         List<NodeAddress> nodeAddresses = new ArrayList<>(seedNodeAddresses);
         if (!nodeAddresses.isEmpty()) {
             // We use the node we have already connected to to request again
@@ -266,21 +309,17 @@ public class RequestDataManager implements MessageListener, ConnectionListener, 
     public void onAllConnectionsLost() {
         closeAllHandlers();
         stopRetryTimer();
-        stopped = true;
         restart();
     }
 
     @Override
     public void onNewConnectionAfterAllConnectionsLost() {
-        closeAllHandlers();
-        stopped = false;
         restart();
     }
 
     @Override
     public void onAwakeFromStandby() {
         closeAllHandlers();
-        stopped = false;
         // restart even if all connections were lost in standby; requesting data opens new connections
         restart();
     }
@@ -350,7 +389,12 @@ public class RequestDataManager implements MessageListener, ConnectionListener, 
 
     private void requestData(NodeAddress nodeAddress, List<NodeAddress> remainingNodeAddresses) {
         if (!stopped) {
+            // the sync cycle takes precedence over a targeted request to the same peer, which the periodic pull repeats later
+            RequestDataHandler targetedHandler = targetedHandlerMap.remove(nodeAddress);
+            if (targetedHandler != null) targetedHandler.cancel();
             if (!handlerMap.containsKey(nodeAddress)) {
+                boolean preliminaryRequest = isPreliminaryDataRequest;
+                int requestSyncCycle = syncCycle;
                 RequestDataHandler requestDataHandler = new RequestDataHandler(networkNode, dataStorage, peerManager,
                         new RequestDataHandler.Listener() {
                             @Override
@@ -363,6 +407,13 @@ public class RequestDataManager implements MessageListener, ConnectionListener, 
                                 // counter. The limit then only bounds requests that fail to make progress, letting
                                 // a large initial sync page through all data within a single startup.
                                 if (numNewItems > 0) numRepeatedRequests = 0;
+
+                                if (wasTruncated) {
+                                    truncatedNodes.add(nodeAddress);
+                                } else {
+                                    truncatedNodes.remove(nodeAddress);
+                                    if (requestSyncCycle == syncCycle) completedSyncCycle = requestSyncCycle;
+                                }
 
                                 // need to remove before listeners are notified as they cause the update call
                                 handlerMap.remove(nodeAddress);
@@ -377,7 +428,7 @@ public class RequestDataManager implements MessageListener, ConnectionListener, 
                                 }
 
                                 // 2. Later we get a response from requestUpdatesData
-                                if (dataUpdateRequested) {
+                                if (dataUpdateRequested && !preliminaryRequest) {
                                     dataUpdateRequested = false;
                                     checkNotNull(listener).onUpdatedDataReceived();
                                 }
@@ -407,6 +458,12 @@ public class RequestDataManager implements MessageListener, ConnectionListener, 
                                             "#################################################################\n", nodeAddress);
                                     checkNotNull(listener).onDataReceived();
                                 }
+
+                                // A failed update can have exhausted failover while this preliminary request was busy.
+                                // Use the now-responsive peer to finish the address-bearing handshake.
+                                if (preliminaryRequest && dataUpdateRequested && handlerMap.isEmpty() && !wasTruncated) {
+                                    requestData(nodeAddress, remainingNodeAddresses);
+                                }
                             }
 
                             @Override
@@ -417,13 +474,19 @@ public class RequestDataManager implements MessageListener, ConnectionListener, 
                                 peerManager.handleConnectionFault(nodeAddress);
                                 handlerMap.remove(nodeAddress);
 
+                                remainingNodeAddresses.removeIf(peerManager::isPeerUnavailable);
                                 if (!remainingNodeAddresses.isEmpty()) {
                                     log.debug("There are remaining nodes available for requesting data. " +
                                             "We will try requestDataFromPeers again.");
                                     NodeAddress nextCandidate = remainingNodeAddresses.get(0);
                                     remainingNodeAddresses.remove(nextCandidate);
                                     requestData(nextCandidate, remainingNodeAddresses);
-                                } else if (handlerMap.isEmpty()) {
+                                } else if (!handlerMap.isEmpty()) {
+                                    log.debug("We could not connect to seed node {} but we have other connection attempts open.", nodeAddress.getFullAddress());
+                                } else if (completedSyncCycle == syncCycle && truncatedNodes.isEmpty()) {
+                                    // keep redundancy through non-seed peers, but do not restart since data was already received
+                                    if (!requestFromNonSeedNodePeers()) log.debug("Request to {} failed but data was already received in this sync cycle.", nodeAddress.getFullAddress());
+                                } else {
                                     // If not other connection attempts are in the handlerMap we assume that no seed
                                     // nodes are available.
                                     log.debug("There is no remaining node available for requesting data. " +
@@ -444,17 +507,20 @@ public class RequestDataManager implements MessageListener, ConnectionListener, 
 
                                     // retry until a node is reachable, else data missed while offline or at bootstrap is only fetched on app restart
                                     if (!requested) {
+                                        ThrottleResult throttleResult = retryLogThrottler.onEvent();
+                                        if (!throttleResult.throttled) {
+                                            log.warn("Data request attempts exhausted. Retrying in {} seconds ({} similar messages suppressed).",
+                                                    RETRY_DELAY_SEC, throttleResult.throttledCount);
+                                        }
                                         restart();
                                     }
-                                } else {
-                                    log.info("We could not connect to seed node {} but we have other connection attempts open.", nodeAddress.getFullAddress());
                                 }
                             }
                         });
                 handlerMap.put(nodeAddress, requestDataHandler);
                 numRepeatedRequests++;
                 numTotalRequests++;
-                requestDataHandler.requestData(nodeAddress, isPreliminaryDataRequest);
+                requestDataHandler.requestData(nodeAddress, preliminaryRequest);
             } else {
                 RequestDataHandler existingHandler = handlerMap.get(nodeAddress);
                 if (existingHandler.isStale()) {
@@ -505,12 +571,13 @@ public class RequestDataManager implements MessageListener, ConnectionListener, 
     }
 
     private void restart() {
-        if (retryTimer == null) {
+        if (!stopped && retryTimer == null) {
             retryTimer = UserThread.runAfter(() -> {
-                        stopped = false;
+                        if (stopped) return;
                         numRepeatedRequests = 0; // reset the repeat limit per sync cycle
                         numTotalRequests = 0;
                         attemptedNonSeedNodes.clear();
+                        syncCycle++;
 
                         stopRetryTimer();
 
@@ -526,6 +593,10 @@ public class RequestDataManager implements MessageListener, ConnectionListener, 
 
                         List<NodeAddress> filteredPersistedPeers = getFilteredNonSeedNodeList(getSortedNodeAddresses(peerManager.getPersistedPeers()), list);
                         list.addAll(filteredPersistedPeers);
+
+                        // mark queued non-seed peers so the exhaustion fallback does not dial them again this cycle
+                        attemptedNonSeedNodes.addAll(filteredReportedPeers);
+                        attemptedNonSeedNodes.addAll(filteredPersistedPeers);
 
                         // prefer connected nodes so short wake windows complete before unreachable candidates time out
                         Set<NodeAddress> connectedNodes = networkNode.getAllConnections().stream()
@@ -569,7 +640,7 @@ public class RequestDataManager implements MessageListener, ConnectionListener, 
         return collection.stream()
                 .filter(e -> !list.contains(e) &&
                         !peerManager.isSelf(e) &&
-                        !peerManager.isWrongNetworkPeer(e))
+                        !peerManager.isPeerUnavailable(e))
                 .collect(Collectors.toList());
     }
 
@@ -608,9 +679,13 @@ public class RequestDataManager implements MessageListener, ConnectionListener, 
         Optional<NodeAddress> peersNodeAddressOptional = connection.getPeersNodeAddressOptional();
         if (peersNodeAddressOptional.isPresent()) {
             NodeAddress nodeAddress = peersNodeAddressOptional.get();
+            RequestDataHandler targetedHandler = targetedHandlerMap.remove(nodeAddress);
+            if (targetedHandler != null) targetedHandler.cancel();
             if (handlerMap.containsKey(nodeAddress)) {
                 handlerMap.get(nodeAddress).cancel();
                 handlerMap.remove(nodeAddress);
+                // a canceled handler reports no fault, so retry unless other requests are still open
+                if (!stopped && handlerMap.isEmpty()) restart();
             }
         } else {
             log.trace("closeRequestDataHandler: nodeAddress not set in connection {}", connection);
@@ -620,6 +695,8 @@ public class RequestDataManager implements MessageListener, ConnectionListener, 
     private void closeAllHandlers() {
         handlerMap.values().forEach(RequestDataHandler::cancel);
         handlerMap.clear();
+        targetedHandlerMap.values().forEach(RequestDataHandler::cancel);
+        targetedHandlerMap.clear();
         getDataRequestHandlers.values().forEach(GetDataRequestHandler::stop);
         getDataRequestHandlers.clear();
     }

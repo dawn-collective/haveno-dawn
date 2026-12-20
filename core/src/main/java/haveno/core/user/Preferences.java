@@ -17,6 +17,7 @@
 
 package haveno.core.user;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
@@ -78,6 +79,8 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
         }
     }
 
+    public record NetworkSettings(MoneroNodesOption nodes, UseTorForXmr tor, String customNodes) {}
+
     private static final ArrayList<BlockChainExplorer> XMR_MAIN_NET_EXPLORERS = new ArrayList<>(Arrays.asList(
             new BlockChainExplorer("xmrchain.net", "https://xmrchain.net/tx/")
     ));
@@ -113,6 +116,10 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
     public static final int CLEAR_DATA_AFTER_DAYS_DISABLED = 99999; // feature effectively disabled until existing user agrees to settings notification
 
 
+    // node edits, fallback, and filters update this snapshot; Tor changes wait for the next start
+    private volatile NetworkSettings effectiveNetworkSettings;
+    private boolean publicMoneroNodesBlocked;
+
     // payload is initialized so the default values are available for Property initialization.
     @Setter
     @Delegate(excludes = ExcludesDelegateMethods.class)
@@ -137,6 +144,10 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
     private final BooleanProperty useStandbyModeProperty = new SimpleBooleanProperty(prefPayload.isUseStandbyMode());
     @Getter
     private final BooleanProperty useSoundForNotificationsProperty = new SimpleBooleanProperty(prefPayload.isUseSoundForNotifications());
+    @Getter
+    private final IntegerProperty repeatNotificationSoundSecondsProperty = new SimpleIntegerProperty(prefPayload.getRepeatNotificationSoundSeconds());
+    @Getter
+    private final BooleanProperty autoCompleteTradesProperty = new SimpleBooleanProperty(prefPayload.isAutoCompleteTrades());
 
     ///////////////////////////////////////////////////////////////////////////////////////////
     // Constructor
@@ -157,6 +168,11 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
         Integer cssThemeFromSettings = readCssThemeFromSettings();
         if (cssThemeFromSettings != null) applyCssTheme(cssThemeFromSettings);
 
+        // restore the language before login, while the encrypted preferences are still unavailable
+        String userLanguageFromSettings = readUserLanguageFromSettings();
+        if (userLanguageFromSettings != null && !userLanguageFromSettings.isEmpty())
+            GlobalSettings.setLocale(new Locale(userLanguageFromSettings, GlobalSettings.getLocale().getCountry()));
+
         useAnimationsProperty.addListener((ov) -> {
             prefPayload.setUseAnimations(useAnimationsProperty.get());
             GlobalSettings.setUseAnimations(prefPayload.isUseAnimations());
@@ -175,6 +191,16 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
 
         useSoundForNotificationsProperty.addListener((ov) -> {
             prefPayload.setUseSoundForNotifications(useSoundForNotificationsProperty.get());
+            requestPersistence();
+        });
+
+        repeatNotificationSoundSecondsProperty.addListener((ov) -> {
+            prefPayload.setRepeatNotificationSoundSeconds(repeatNotificationSoundSecondsProperty.get());
+            requestPersistence();
+        });
+
+        autoCompleteTradesProperty.addListener((ov) -> {
+            prefPayload.setAutoCompleteTrades(autoCompleteTradesProperty.get());
             requestPersistence();
         });
 
@@ -227,12 +253,20 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
             prefPayload.setBsqAverageTrimThreshold(0.05);
         }
 
+        // Reset invalid limits saved by older versions to the most restrictive value.
+        double maxPriceDistanceInPercent = prefPayload.getMaxPriceDistanceInPercent();
+        if (!(maxPriceDistanceInPercent >= 0 && maxPriceDistanceInPercent <= 1)) {
+            prefPayload.setMaxPriceDistanceInPercent(0);
+        }
+
         setupPreferences();
     }
 
     private void initNewPreferences() {
         prefPayload = new PreferencesPayload();
-        prefPayload.setUserLanguage(GlobalSettings.getLocale().getLanguage());
+        String userLanguageFromSettings = readUserLanguageFromSettings();
+        prefPayload.setUserLanguage(userLanguageFromSettings != null && !userLanguageFromSettings.isEmpty() ?
+                userLanguageFromSettings : GlobalSettings.getLocale().getLanguage());
         prefPayload.setUserCountry(CountryUtil.getDefaultCountry());
         GlobalSettings.setLocale(new Locale(prefPayload.getUserLanguage(), prefPayload.getUserCountry().code));
 
@@ -276,12 +310,17 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
         useAnimationsProperty.set(prefPayload.isUseAnimations());
         useStandbyModeProperty.set(prefPayload.isUseStandbyMode());
         useSoundForNotificationsProperty.set(prefPayload.isUseSoundForNotifications());
+        repeatNotificationSoundSecondsProperty.set(prefPayload.getRepeatNotificationSoundSeconds());
+        autoCompleteTradesProperty.set(prefPayload.isAutoCompleteTrades());
 
         // read the css theme from the unencrypted store, migrating from the encrypted payload on first run
         Integer cssThemeFromSettings = readCssThemeFromSettings();
         int cssTheme = cssThemeFromSettings != null ? cssThemeFromSettings : prefPayload.getCssTheme();
         applyCssTheme(cssTheme);
         writeCssThemeToSettings(cssTheme);
+
+        // mirror the loaded language for the next login, including migration from existing preferences
+        writeUserLanguageToSettings(prefPayload.getUserLanguage());
 
 
         // if no valid Monero block explorer is set, select the 1st valid Monero block explorer
@@ -357,14 +396,91 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
     // API
     ///////////////////////////////////////////////////////////////////////////////////////////
 
+    public synchronized NetworkSettings getNetworkSettings() {
+        return new NetworkSettings(MoneroNodesOption.values()[getMoneroNodesOptionOrdinal()],
+                UseTorForXmr.values()[getUseTorForXmrOrdinal()], getMoneroNodes());
+    }
+
+    public NetworkSettings getEffectiveNetworkSettings() {
+        return effectiveNetworkSettings == null ? getNetworkSettings() : effectiveNetworkSettings;
+    }
+
+    public synchronized void captureEffectiveNetworkSettings() {
+        if (effectiveNetworkSettings == null) effectiveNetworkSettings = getNetworkSettings();
+    }
+
+    public synchronized void setEffectiveMoneroNodesOption(MoneroNodesOption option) {
+        applyNodeSettings(option, getEffectiveNetworkSettings().customNodes());
+    }
+
+    public synchronized void setCustomNodes(String customNodes) {
+        applyNodeSettings(getEffectiveNetworkSettings().nodes(), customNodes);
+    }
+
+    public synchronized void applyNodeSettings(MoneroNodesOption nodes, String customNodes) {
+        captureEffectiveNetworkSettings();
+        synchronized (prefPayload) { // serialization reads both fields, so write them under the payload lock
+            prefPayload.setMoneroNodesOptionOrdinal(nodes.ordinal());
+            prefPayload.setMoneroNodes(customNodes);
+        }
+        effectiveNetworkSettings = new NetworkSettings(nodes, effectiveNetworkSettings.tor(), customNodes);
+        requestPersistence();
+    }
+
+    // check the filter and save atomically before a live node edit
+    public synchronized boolean applyNodeSettingsUnlessBlocked(MoneroNodesOption nodes, String customNodes) {
+        if (nodes == MoneroNodesOption.PUBLIC && publicMoneroNodesBlocked) return false;
+        applyNodeSettings(nodes, customNodes);
+        return true;
+    }
+
+    public synchronized void restoreNodeSettings(NetworkSettings previous) {
+        MoneroNodesOption nodes = previous.nodes() == MoneroNodesOption.PUBLIC && publicMoneroNodesBlocked ?
+                MoneroNodesOption.PROVIDED : previous.nodes();
+        applyNodeSettings(nodes, previous.customNodes());
+    }
+
+    public synchronized void setTorForNextStart(UseTorForXmr tor) {
+        captureEffectiveNetworkSettings();
+        prefPayload.setUseTorForXmrOrdinal(tor.ordinal());
+        requestPersistence();
+    }
+
+    public synchronized void setPublicMoneroNodesBlocked(boolean blocked) {
+        publicMoneroNodesBlocked = blocked;
+        if (!blocked) return;
+        captureEffectiveNetworkSettings();
+        if (effectiveNetworkSettings.nodes() == MoneroNodesOption.PUBLIC) {
+            setEffectiveMoneroNodesOption(MoneroNodesOption.PROVIDED);
+        }
+        if (getNetworkSettings().nodes() == MoneroNodesOption.PUBLIC) {
+            prefPayload.setMoneroNodesOptionOrdinal(MoneroNodesOption.PROVIDED.ordinal());
+            requestPersistence();
+        }
+    }
+
     public MoneroNodesOption getMoneroNodesOption() {
-        return XmrNodes.MoneroNodesOption.values()[getMoneroNodesOptionOrdinal()];
+        return getEffectiveNetworkSettings().nodes();
     }
 
     public void dontShowAgain(String key, boolean dontShowAgain) {
         prefPayload.getDontShowAgainMap().put(key, dontShowAgain);
         requestPersistence();
         dontShowAgainMapAsObservable.put(key, dontShowAgain);
+    }
+
+    private static final String DAWN_UPDATE_KEY = "auto_update_enabled";
+
+    public boolean hasAutoCheckForUpdatesPreference() {
+        return prefPayload.getDontShowAgainMap().containsKey(DAWN_UPDATE_KEY);
+    }
+
+    public boolean isAutoCheckForUpdates() {
+        return Boolean.TRUE.equals(prefPayload.getDontShowAgainMap().get(DAWN_UPDATE_KEY));
+    }
+
+    public void setAutoCheckForUpdates(boolean enabled) {
+        dontShowAgain(DAWN_UPDATE_KEY, enabled);
     }
 
     public void resetDontShowAgain() {
@@ -387,8 +503,20 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
     }
 
     ///////////////////////////////////////////////////////////////////////////////////////////
-    // Css theme is kept in the unencrypted StartupSettings store so it can be applied before login
+    // UI settings are kept in the unencrypted StartupSettings store so they can be applied before login
     ///////////////////////////////////////////////////////////////////////////////////////////
+
+    public boolean isUseSoftwareRendering() {
+        return config != null && StartupSettings.read(config.appDataDir)
+                .getAsOptionalBoolean(CookieKey.USE_SOFTWARE_RENDERING).orElse(false);
+    }
+
+    public boolean setUseSoftwareRendering(boolean useSoftwareRendering) {
+        if (config == null) return false;
+        Cookie updates = new Cookie();
+        updates.putAsBoolean(CookieKey.USE_SOFTWARE_RENDERING, useSoftwareRendering);
+        return StartupSettings.write(config.appDataDir, updates);
+    }
 
     private void applyCssTheme(int cssTheme) {
         prefPayload.setCssTheme(cssTheme);
@@ -406,6 +534,18 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
         if (config == null) return; // config is stubbed as null in some tests
         Cookie updates = new Cookie();
         updates.putAsBoolean(CookieKey.CSS_THEME, cssTheme == 1);
+        StartupSettings.write(config.appDataDir, updates);
+    }
+
+    private String readUserLanguageFromSettings() {
+        if (config == null) return null; // config is stubbed as null in some tests
+        return StartupSettings.read(config.appDataDir).get(CookieKey.USER_LANGUAGE);
+    }
+
+    private void writeUserLanguageToSettings(String userLanguage) {
+        if (config == null || userLanguage == null) return;
+        Cookie updates = new Cookie();
+        updates.put(CookieKey.USER_LANGUAGE, userLanguage);
         StartupSettings.write(config.appDataDir, updates);
     }
 
@@ -460,8 +600,8 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
         requestPersistence();
     }
 
-    public void setTacAcceptedV190(boolean tacAccepted) {
-        prefPayload.setTacAcceptedV190(tacAccepted);
+    public void setTacAcceptedVersion(int tacAcceptedVersion) {
+        prefPayload.setTacAcceptedVersion(tacAcceptedVersion);
         // accepted during startup, before deferred writes are permitted, so persist immediately
         persistenceManager.forcePersistNow();
     }
@@ -519,6 +659,7 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
         prefPayload.setUserLanguage(userLanguageCode);
         if (prefPayload.getUserCountry() != null && prefPayload.getUserLanguage() != null)
             GlobalSettings.setLocale(new Locale(prefPayload.getUserLanguage(), prefPayload.getUserCountry().code));
+        writeUserLanguageToSettings(userLanguageCode);
         requestPersistence();
     }
 
@@ -569,6 +710,8 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
     }
 
     public void setMaxPriceDistanceInPercent(double maxPriceDistanceInPercent) {
+        checkArgument(maxPriceDistanceInPercent >= 0 && maxPriceDistanceInPercent <= 1,
+                "Maximum price deviation must be between 0% and 100%");
         prefPayload.setMaxPriceDistanceInPercent(maxPriceDistanceInPercent);
         requestPersistence();
     }
@@ -698,8 +841,9 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
         requestPersistence();
     }
 
-    public void setMoneroNodes(String moneroNodes) {
+    public synchronized void setMoneroNodes(String moneroNodes) {
         prefPayload.setMoneroNodes(moneroNodes);
+        if (effectiveNetworkSettings != null) effectiveNetworkSettings = new NetworkSettings(effectiveNetworkSettings.nodes(), effectiveNetworkSettings.tor(), moneroNodes);
         requestPersistence();
     }
 
@@ -784,13 +928,15 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
         persistenceManager.forcePersistNow();
     }
 
-    public void setUseTorForXmrOrdinal(int useTorForXmrOrdinal) {
+    public synchronized void setUseTorForXmrOrdinal(int useTorForXmrOrdinal) {
         prefPayload.setUseTorForXmrOrdinal(useTorForXmrOrdinal);
+        if (effectiveNetworkSettings != null) effectiveNetworkSettings = new NetworkSettings(effectiveNetworkSettings.nodes(), UseTorForXmr.values()[useTorForXmrOrdinal], effectiveNetworkSettings.customNodes());
         requestPersistence();
     }
 
-    public void setMoneroNodesOptionOrdinal(int moneroNodesOptionOrdinal) {
+    public synchronized void setMoneroNodesOptionOrdinal(int moneroNodesOptionOrdinal) {
         prefPayload.setMoneroNodesOptionOrdinal(moneroNodesOptionOrdinal);
+        if (effectiveNetworkSettings != null) effectiveNetworkSettings = new NetworkSettings(MoneroNodesOption.values()[moneroNodesOptionOrdinal], effectiveNetworkSettings.tor(), effectiveNetworkSettings.customNodes());
         requestPersistence();
     }
 
@@ -830,6 +976,14 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
 
     public void setUseSoundForNotifications(boolean useSoundForNotifications) {
         this.useSoundForNotificationsProperty.set(useSoundForNotifications);
+    }
+
+    public void setRepeatNotificationSoundSeconds(int repeatNotificationSoundSeconds) {
+        this.repeatNotificationSoundSecondsProperty.set(repeatNotificationSoundSeconds);
+    }
+
+    public void setAutoCompleteTrades(boolean autoCompleteTrades) {
+        this.autoCompleteTradesProperty.set(autoCompleteTrades);
     }
 
     public void setTakeOfferSelectedPaymentAccountId(String value) {
@@ -939,7 +1093,7 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
     }
 
     public UseTorForXmr getUseTorForXmr() {
-        return UseTorForXmr.class.getEnumConstants()[prefPayload.getUseTorForXmrOrdinal()];
+        return getEffectiveNetworkSettings().tor();
     }
 
     public boolean isProxyApplied(boolean wasWalletSynced) {
@@ -952,6 +1106,11 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
 
     public boolean isDepositAddressesExpanded() {
         return prefPayload.isDepositAddressesExpanded();
+    }
+
+    // an explicit option also applies before the preferences are read, which needs an open account
+    public boolean isUseNativeXmrWallet() {
+        return config.useNativeXmrWalletOptionSetExplicitly ? config.useNativeXmrWallet : prefPayload.isUseNativeXmrWallet();
     }
 
     public double getSecurityDepositAsPercent(PaymentAccount paymentAccount) {
@@ -1007,6 +1166,8 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
         void setTacAccepted(boolean tacAccepted);
 
         void setUseNativeXmrWallet(boolean useNativeXmrWallet);
+
+        boolean isUseNativeXmrWallet();
 
         void setUseAnimations(boolean useAnimations);
 
@@ -1122,6 +1283,10 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
 
         void setUseSoundForNotifications(boolean useSoundForNotifications);
 
+        void setRepeatNotificationSoundSeconds(int repeatNotificationSoundSeconds);
+
+        void setAutoCompleteTrades(boolean autoCompleteTrades);
+
         void setTakeOfferSelectedPaymentAccountId(String value);
 
         void setIgnoreDustThreshold(int value);
@@ -1144,7 +1309,7 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
 
         void setTacAcceptedV120(boolean tacAccepted);
 
-        void setTacAcceptedV190(boolean tacAccepted);
+        void setTacAcceptedVersion(int tacAcceptedVersion);
 
         void setBsqAverageTrimThreshold(double bsqAverageTrimThreshold);
 

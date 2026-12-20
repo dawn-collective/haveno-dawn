@@ -44,7 +44,8 @@
     -fx-fill: -fx-accent;
 }
 
-.highlight:hover {
+.highlight:hover,
+.button-badge:hover .highlight {
     -fx-text-fill: -bs-text-color;
     -fx-fill: -bs-text-color;
 }
@@ -165,19 +166,36 @@
     -fx-padding: 0 40 0 40;
     -fx-effect: dropshadow(gaussian, -bs-text-color-transparent, 2, 0, 0, 0, 1);
     -fx-cursor: hand;
+    -jfx-disable-visual-focus: true;
 }
 
-.jfx-button:hover, .jfx-button:focused {
+.jfx-button > .jfx-rippler {
+    -jfx-rippler-disabled: true;
+}
+
+/* show a static pressed tint within each button's background shape */
+.jfx-button:armed > .jfx-rippler {
+    -fx-background-color: rgba(0, 0, 0, 0.16);
+    -fx-background-radius: inherit;
+    -fx-background-insets: inherit;
+}
+
+.jfx-button:hover, .jfx-button:focus-visible {
     -fx-background-color: derive(-bs-color-gray-2, -10%);
 }
 
-.action-button:hover, .action-button:focused {
+.action-button:hover, .action-button:focus-visible {
     -fx-background-color: derive(-bs-color-primary-dark, -10%);
 }
 
 .action-button {
+    -bs-color-primary-dark: #1d4ed8;
     -fx-background-color: -bs-color-primary-dark;
     -fx-text-fill: -bs-background-color;
+}
+
+.action-button.destructive-button {
+    -bs-color-primary-dark: -bs-red;
 }
 
 .action-button.compact-button, .compact-button  {
@@ -213,6 +231,14 @@
 .jfx-checkbox {
     -jfx-checked-color: -bs-color-primary;
     -fx-font-size: 0.692em;
+}
+
+.jfx-check-box {
+    -jfx-checked-color: -bs-control-accent;
+}
+
+.jfx-radio-button {
+    -jfx-selected-color: -bs-control-accent;
 }
 
 .jfx-check-box .box,
@@ -304,6 +330,83 @@
     -fx-background-color: null;
     -fx-border-color: -bs-color-gray-line;
     -fx-shape: "M 0 0 l 3.5 4 l 3.5 -4";
+}
+
+/* filter inputs are pills like the filter toggles */
+.filter-pill {
+    -fx-padding: 5 14 5 14;
+    -fx-background-radius: 999;
+    -fx-border-radius: 999;
+}
+
+.filter-pill > .arrow-button {
+    -fx-background-radius: 0 999 999 0;
+    -fx-border-radius: 0 999 999 0;
+}
+
+.filter-pill.jfx-text-field {
+    -fx-padding: 5 14 5 36; /* room for the search icon */
+}
+
+/* bordered filter pills paint their full height like the filter toggles */
+.filter-pill.input-with-border {
+    -fx-padding: 6 14 6 14;
+    -fx-border-insets: 0;
+    -fx-background-insets: 0;
+}
+
+.filter-pill.input-with-border.jfx-text-field {
+    -fx-padding: 6 14 6 36;
+}
+
+.filter-pill > .filter-icon {
+    -fx-fill: -bs-rd-font-lighter;
+}
+
+/* Context menus: rounded card with a soft hover tint on items */
+.context-menu {
+    -fx-min-width: 190;
+    -fx-padding: 5;
+    -fx-background-color: -bs-context-menu-background;
+    -fx-background-insets: 0;
+    -fx-background-radius: 9;
+    -fx-border-color: -bs-color-border-form-field;
+    -fx-border-width: 1;
+    -fx-border-radius: 9;
+    -fx-effect: dropshadow(gaussian, rgba(0, 0, 0, 0.35), 35, 0, 0, 10);
+}
+
+.context-menu .menu-item {
+    -fx-padding: 8 10;
+    -fx-background-radius: 6;
+}
+
+.context-menu .menu-item .label {
+    -fx-text-fill: -bs-text-color;
+    -fx-font-size: 13.5;
+}
+
+.context-menu .menu-item:focused {
+    -fx-background-color: -bs-context-menu-hover;
+}
+
+.context-menu .menu-item,
+.context-menu .menu-item * {
+    -fx-cursor: hand;
+}
+
+.context-menu .menu-item:disabled,
+.context-menu .menu-item:disabled * {
+    -fx-cursor: default;
+}
+
+.context-menu .separator {
+    -fx-padding: 4;
+}
+
+.context-menu .separator .line {
+    -fx-border-color: -bs-color-gray-1;
+    -fx-border-width: 1 0 0 0;
 }
 
 .combo-box-popup {
@@ -418,8 +521,7 @@
 .list-view .list-cell:even {
     -fx-background-color: derive(-bs-background-color, 5%);
 }
-.list-view .list-cell:hover,
-.table-view .table-cell:hover {
+.list-view .list-cell:hover {
     -fx-background: -bs-combo-popup-hover;
     -fx-background-color: -bs-combo-popup-hover;
 }
@@ -469,6 +571,43 @@ tree-table-view:focused {
 .table-row-cell:filled > .table-cell:selected,
 .tree-table-row-cell:filled > .tree-table-cell:selected {
     -fx-background-insets: 0;
+}
+
+/* preferences currency lists */
+.list-view.preferences-currency-list,
+.list-view.preferences-currency-list:focused {
+    -fx-background-color: -bs-background-color;
+    -fx-background-insets: 0;
+    -fx-background-radius: 8;
+    -fx-border-color: -bs-color-border-form-field;
+    -fx-border-width: 1;
+    -fx-border-radius: 8;
+    -fx-padding: 4;
+}
+
+.list-view.preferences-currency-list:focused {
+    -fx-border-color: -bs-color-primary;
+}
+
+.list-view.preferences-currency-list .list-cell {
+    /* keep long names from pushing the remove button outside the viewport */
+    -fx-pref-width: 0;
+    -fx-padding: 7 10 7 10;
+    -fx-background-radius: 4;
+}
+
+.preferences-currency-list .preferences-currency-remove {
+    -fx-opacity: 0;
+    -fx-padding: 0;
+    -fx-min-width: 24;
+    -fx-max-width: 24;
+    -fx-min-height: 24;
+    -fx-max-height: 24;
+}
+
+.preferences-currency-list .list-cell:hover .preferences-currency-remove,
+.preferences-currency-list .preferences-currency-remove:focused {
+    -fx-opacity: 1;
 }
 
 /* combo box list view */
@@ -649,19 +788,65 @@ tree-table-view:focused {
     -fx-border-insets: 0 0 0 0;
 }
 
-.jfx-toggle-button,
-.jfx-toggle-button:armed,
-.jfx-toggle-button:hover,
-.jfx-toggle-button:focused,
-.jfx-toggle-button:selected,
-.jfx-toggle-button:focused:selected {
-    -jfx-toggle-color: -bs-color-primary-dark;
-    -jfx-size: 8;
-    -fx-padding: -6 8 -6 8; /* offset skin's ripple padding to tighten stacked toggles */
+.pill-toggle-button {
+    -bs-pill-toggle-color: -bs-color-primary;
+    -fx-background-color: transparent;
+    -fx-padding: 6;
+    -fx-graphic-text-gap: 8;
+    -fx-alignment: center-left;
+    -fx-text-fill: -bs-rd-font-dark-gray;
+    -fx-cursor: hand;
 }
 
-.jfx-toggle-button:hover {
-    -fx-cursor: hand;
+.pill-toggle-button:disabled {
+    -fx-opacity: 0.4;
+}
+
+.pill-toggle-track {
+    -fx-min-width: 32;
+    -fx-pref-width: 32;
+    -fx-max-width: 32;
+    -fx-min-height: 18;
+    -fx-pref-height: 18;
+    -fx-max-height: 18;
+    -fx-background-color: -bs-color-gray-2;
+    -fx-background-radius: 9;
+}
+
+.pill-toggle-selected-track {
+    -fx-background-color: -bs-pill-toggle-color;
+    -fx-background-radius: 9;
+}
+
+.pill-toggle-thumb {
+    -fx-min-width: 14;
+    -fx-pref-width: 14;
+    -fx-max-width: 14;
+    -fx-min-height: 14;
+    -fx-pref-height: 14;
+    -fx-max-height: 14;
+    -fx-background-color: white;
+    -fx-background-radius: 7;
+}
+
+.pill-toggle-button:hover .pill-toggle-track {
+    -fx-background-color: derive(-bs-color-gray-2, -6%);
+}
+
+.pill-toggle-button:hover .pill-toggle-selected-track {
+    -fx-background-color: derive(-bs-pill-toggle-color, -6%);
+}
+
+.pill-toggle-button:focus-visible .pill-toggle-track {
+    -fx-border-color: -bs-hero-primary;
+    -fx-border-width: 1.5;
+    -fx-border-insets: -3;
+    -fx-border-radius: 12;
+}
+
+.pill-toggle-button:armed .pill-toggle-thumb {
+    -fx-scale-x: 0.94;
+    -fx-scale-y: 0.94;
 }
 
 .jfx-text-area {
@@ -691,7 +876,7 @@ tree-table-view:focused {
 
 .wallet-seed-words .content,
 .wallet-seed-words:focused .content {
-    -fx-padding: 12;
+    -fx-padding: 12 6;
 }
 
 .jfx-date-picker {
@@ -1004,6 +1189,44 @@ tree-table-view:focused {
     -fx-padding: 0 3 0 0;
 }
 
+.portfolio-header,
+.funds-header,
+.support-header {
+    -fx-background-color: -bs-color-gray-background;
+    -fx-border-color: transparent transparent -bs-rd-tab-border transparent;
+    -fx-border-width: 0 0 1 0;
+}
+
+.portfolio-header .jfx-tab-pane .tab-header-background,
+.funds-header .jfx-tab-pane .tab-header-background,
+.support-header .jfx-tab-pane .tab-header-background {
+    -fx-border-width: 0;
+}
+
+.portfolio-header .jfx-tab-pane .tab-header-area .tab-down-button,
+.funds-header .jfx-tab-pane .tab-header-area .tab-down-button,
+.support-header .jfx-tab-pane .tab-header-area .tab-down-button {
+    -fx-background-color: -bs-rd-font-light;
+}
+
+.portfolio-header-controls,
+.funds-header-controls,
+.support-header-controls {
+    -fx-padding: 0 0 0 15;
+}
+
+.portfolio-header-controls .jfx-text-field,
+.funds-header-controls .jfx-text-field,
+.support-header-controls .jfx-text-field {
+    -fx-padding: 5 12 5 34; /* room for the search icon */
+}
+
+.portfolio-header-separator,
+.funds-header-separator,
+.support-header-separator {
+    -fx-padding: 0 12;
+}
+
 .nav-separator {
     -fx-max-width: 1;
     -fx-min-width: 1;
@@ -1019,7 +1242,9 @@ tree-table-view:focused {
 
 
 .jfx-badge > .nav-button,
-.jfx-badge > .nav-secondary-button {
+.jfx-badge > .nav-secondary-button,
+.nav-notification > .nav-button,
+.nav-notification > .nav-secondary-button {
     -fx-translate-y: 1;
 }
 
@@ -1030,6 +1255,50 @@ tree-table-view:focused {
     -fx-padding: 7 15;
     -fx-background-radius: 999;
     -fx-border-radius: 999;
+}
+
+.trade-update-dot,
+.support-update-dot {
+    -fx-fill: -bs-red;
+}
+
+.nav-unread-dot,
+.tab-unread-dot {
+    -fx-fill: -bs-red;
+    -fx-stroke: -bs-rd-nav-unread-dot-stroke;
+    -fx-stroke-width: 1.5;
+}
+
+.tab-unread-dot {
+    -fx-stroke: -bs-color-gray-background;
+}
+
+.nav-primary .nav-unread-dot {
+    -fx-translate-x: 4;
+    -fx-translate-y: -4;
+}
+
+.nav-count-badge {
+    -fx-font-size: 10px;
+    -fx-font-family: "IBM Plex Sans";
+    -fx-font-weight: bold;
+    -fx-min-width: 17;
+    -fx-min-height: 17;
+    -fx-max-height: 17;
+    -fx-padding: 0 4 0 4;
+    -fx-alignment: center;
+    -fx-text-fill: white;
+    -fx-background-color: -bs-rd-nav-unread-dot-stroke, -bs-rd-nav-badge-neutral;
+    -fx-background-insets: 0, 1.5;
+    -fx-background-radius: 999;
+}
+
+.nav-count-badge:unread {
+    -fx-background-color: -bs-rd-nav-unread-dot-stroke, -bs-red;
+}
+
+.nav-secondary .nav-unread-dot {
+    -fx-stroke: -bs-content-pane-bg-top;
 }
 
 .nav-button .text {
@@ -1061,6 +1330,7 @@ tree-table-view:focused {
 
 .nav-secondary-button {
     -fx-cursor: hand;
+    -fx-background-color: transparent;
     -fx-padding: 8 2 8 2;
     -fx-border-insets: 0 12 1 12;
     -fx-border-color: transparent;
@@ -1188,6 +1458,11 @@ tree-table-view:focused {
     -fx-border-radius: 10;
     -fx-padding: 24 28 12 28;
     -fx-effect: dropshadow(gaussian, -bs-wizard-card-shadow, 24, 0, 0, 6);
+}
+
+/* outline pulldowns like the wizard fields so they stand out from the card */
+.wizard-card .jfx-combo-box {
+    -fx-border-color: -bs-login-field-border;
 }
 
 .startup-wizard-footer-label {
@@ -1613,7 +1888,8 @@ tree-table-view:focused {
  * Icons                                                                       *
  *                                                                             *
  ******************************************************************************/
-.icon, .icon:hover {
+.icon, .icon:hover,
+.peer-info-icon, .peer-info-icon * {
     -fx-cursor: hand;
 }
 
@@ -1633,6 +1909,65 @@ tree-table-view:focused {
     -fx-background-color: transparent;
 }
 
+.chat-icon {
+    -fx-fill: transparent;
+    -fx-stroke: -bs-color-gray-6;
+    -fx-stroke-width: 1.35;
+    -fx-stroke-line-cap: round;
+    -fx-stroke-line-join: round;
+}
+.chat-icon-button, .chat-icon-button * {
+    -fx-cursor: hand;
+}
+.chat-badge:hover .chat-icon,
+.chat-icon-button:hover .chat-icon,
+.chat-icon-button:focus-visible .chat-icon {
+    -fx-stroke: -fx-accent;
+}
+
+.chat-badge .badge-pane,
+.chat-count {
+    -fx-background-color: -bs-red;
+    -fx-background-radius: 999;
+    -fx-min-width: 16;
+    -fx-pref-width: -1;
+    -fx-min-height: 16;
+    -fx-pref-height: 16;
+    -fx-max-height: 16;
+    -fx-padding: 0 3;
+    -fx-alignment: center;
+}
+.table-view .table-row-cell .table-cell .chat-badge .badge-pane .label,
+.chat-count {
+    -fx-font-size: 10px;
+    -fx-font-weight: bold;
+    -fx-text-fill: -bs-white;
+}
+.chat-badge .badge-pane {
+    -fx-min-width: 13;
+    -fx-min-height: 13;
+    -fx-pref-height: 13;
+    -fx-max-height: 13;
+    -fx-padding: 0 2;
+    -fx-border-color: -bs-color-background-row-even;
+    -fx-border-width: 1;
+    -fx-border-insets: -1;
+    -fx-border-radius: 999;
+}
+.chat-badge > Group {
+    -fx-translate-x: 7;
+    -fx-translate-y: -3;
+}
+.table-row-cell:odd .chat-badge .badge-pane {
+    -fx-border-color: -bs-color-background-row-odd;
+}
+.table-row-cell:filled:hover .chat-badge .badge-pane {
+    -fx-border-color: -bs-color-background-row-hover;
+}
+.table-row-cell:filled:selected .chat-badge .badge-pane {
+    -fx-border-color: -fx-selection-bar;
+}
+
 .copy-icon-disputes {
     -fx-text-fill: -bs-background-color;
 }
@@ -1643,6 +1978,15 @@ tree-table-view:focused {
 
 .copy-icon:hover {
     -fx-text-fill: -bs-text-color;
+}
+
+.transaction-address-copy .glyph-icon {
+    -fx-fill: -bs-color-gray-dim;
+}
+
+.transaction-address-copy:hover .glyph-icon,
+.transaction-address-copy:focused .glyph-icon {
+    -fx-fill: -fx-accent;
 }
 
 .received-funds-icon {
@@ -1790,7 +2134,6 @@ textfield */
 }
 
 .hyperlink:hover,
-.hyperlink:visited,
 .hyperlink:hover:visited {
     -fx-underline: false;
 }
@@ -1825,7 +2168,7 @@ textfield */
 .cell-faded {
     -fx-opacity: 0.4;
 }
-.table-view .table-row-cell:hover .table-cell {
+.table-view .table-row-cell:filled:hover .table-cell {
     -fx-background: -bs-combo-popup-hover;
     -fx-background-color: -bs-combo-popup-hover;
     -fx-border-color: transparent;
@@ -1928,12 +2271,40 @@ textfield */
 
 .table-view {
     -fx-control-inner-background-alt: -fx-control-inner-background;
+    /* no frame of its own, which would inset the body of an empty table from its header */
+    -fx-background-insets: 0;
     -fx-padding: 0;
 }
 
+/* rounded tables are not clipped, so a shadow can show around them: the header rounds the top corners
+   and a clip on the rows the bottom ones */
+.table-view.rounded-table {
+    -fx-background-radius: 10;
+}
+
+.table-view.rounded-table > .column-header-background {
+    -fx-background-radius: 10 10 0 0;
+}
+
+/* edge headers show the rounded header row through: their own fill would square its corners */
+.table-view.rounded-table .column-header.first-column,
+.table-view.rounded-table .column-header.last-column {
+    -fx-background-color: transparent;
+}
+
+.table-view.rounded-table > .placeholder {
+    -fx-background-radius: 0 0 10 10;
+}
+
+/* wrapper drawing the card of a table that is clipped whole */
+.table-card {
+    -fx-background-color: -bs-color-background-row-even;
+    -fx-background-radius: 10;
+}
+
 .table-view .column-header-background {
-    -fx-background-color: -bs-color-background-pane;
-    -fx-border-color: -bs-color-border-form-field;
+    -fx-background-color: -bs-color-table-header-background;
+    -fx-border-color: -bs-color-hairline;
     -fx-border-width: 0 0 1 0;
 }
 
@@ -1947,7 +2318,7 @@ textfield */
 
 .table-view .column-header {
     -fx-border-color: transparent;
-    -fx-background-color: -bs-color-background-pane;
+    -fx-background-color: -bs-color-table-header-background;
 }
 
 /* horizontal scrollbars are never needed and are flickering at scaling so lets turn them off */
@@ -2042,7 +2413,6 @@ textfield */
 }
 
 .table-view .table-row-cell .hyperlink:hover,
-.table-view .table-row-cell .hyperlink:visited,
 .table-view .table-row-cell .hyperlink:hover:visited {
     -fx-underline: false;
     -fx-border-style: none;
@@ -2054,8 +2424,8 @@ textfield */
     -fx-border-width: 0px;
 }
 
-.table-view.large-rows .table-row-cell {
-    -fx-cell-size: 47px;
+.table-view.large-rows {
+    -fx-fixed-cell-size: 40px;
 }
 
 .table-view.offer-table {
@@ -2152,7 +2522,7 @@ textfield */
 .send-address-field {
     -fx-font-family: "IBM Plex Mono";
     -fx-font-size: 0.923em;
-    -fx-padding: 7 34 7 14;
+    -fx-padding: 8 34 8 14; /* one line matches the amount field's height, with room for the check */
 }
 
 .send-valid-check {
@@ -2247,6 +2617,67 @@ textfield */
     -fx-text-fill: -bs-text-color;
 }
 
+/* Transaction notes and confirmation status in the detail sheet. */
+.tx-note-add {
+    -fx-background-color: transparent;
+    -fx-background-insets: -1 0 0 0; /* cover the divider so the hover tint's top edge is even */
+    -fx-background-radius: 0 0 9 9;
+    -fx-text-fill: -bs-color-primary;
+    -fx-font-family: "IBM Plex Sans Medium";
+    -fx-graphic-text-gap: 8;
+    -fx-padding: 13 18;
+    -fx-cursor: hand;
+}
+
+.tx-note-add .glyph-icon {
+    -fx-fill: -bs-color-primary;
+}
+.tx-note-add:hover {
+    -fx-background-color: rgba(35, 92, 188, 0.07);
+}
+.tx-note-save {
+    -fx-padding: 5 14;
+}
+
+/* keep the scrollbar background from covering the editor's rounded outline */
+.tx-note-editor .scroll-bar,
+.tx-note-editor .scroll-bar .track,
+.tx-note-editor .scroll-bar .track-background {
+    -fx-background-color: transparent;
+}
+
+.tx-note-editor .scroll-bar .track {
+    -fx-border-color: transparent;
+}
+
+.tx-status {
+    -fx-background-color: rgba(194, 124, 14, 0.12);
+    -fx-background-radius: 999;
+    -fx-padding: 2 10 2 7;
+    -fx-graphic-text-gap: 6;
+    -fx-font-size: 0.923em;
+    -fx-text-fill: #c27c0e;
+}
+
+.tx-status .progress-indicator {
+    -fx-progress-color: #c27c0e;
+    -fx-translate-y: -0.5; /* ring art sits half a pixel low in its box */
+}
+.tx-status:confirmed {
+    -fx-background-color: rgba(62, 163, 74, 0.12);
+    -fx-text-fill: -bs-rd-green-dark;
+}
+.tx-status:confirmed .glyph-icon {
+    -fx-fill: -bs-rd-green-dark;
+}
+.tx-status:failed {
+    -fx-background-color: rgba(204, 51, 51, 0.12);
+    -fx-text-fill: -bs-rd-error-red;
+}
+.tx-status:failed .glyph-icon {
+    -fx-fill: -bs-rd-error-red;
+}
+
 /* Withdraw success — green check badge over the same detail sheet. */
 .tx-sent-icon {
     -fx-background-color: linear-gradient(to bottom right, rgba(62, 163, 74, 0.20), rgba(62, 163, 74, 0.07));
@@ -2285,11 +2716,11 @@ textfield */
 }
 
 /* Full-row hover tint incl. the filler edge; cell borders go transparent so the translucent tint
-   can't stack into a grid outline. The .offer-table specificity outweighs the dark theme's row rules. */
-.table-view.offer-table .table-row-cell:hover {
+   can't stack into a grid outline. Theme overrides supply the final hover color. */
+.table-view.offer-table .table-row-cell:filled:hover {
     -fx-background-color: -bs-combo-popup-hover;
 }
-.table-view.offer-table .table-row-cell:hover .table-cell {
+.table-view.offer-table .table-row-cell:filled:hover .table-cell {
     -fx-background: -bs-combo-popup-hover;
     -fx-background-color: -bs-combo-popup-hover;
     -fx-border-color: transparent;
@@ -2310,6 +2741,99 @@ textfield */
     -fx-cursor: default;
 }
 
+/* Rows at the price of the offer in focus on the depth chart take a dim bar on the left edge. The card in the
+   selectors outranks the theme's hover and selection rules. */
+.offer-book-card .table-view.offer-table .table-row-cell:linked-sibling:even .table-cell.first-column {
+    -fx-background-color: -bs-color-row-sibling-bar, -bs-color-background-row-even;
+    -fx-background-insets: 0, 0 0 0 2;
+}
+.offer-book-card .table-view.offer-table .table-row-cell:linked-sibling:odd .table-cell.first-column {
+    -fx-background-color: -bs-color-row-sibling-bar, -bs-color-background-row-odd;
+    -fx-background-insets: 0, 0 0 0 2;
+}
+
+/* A new offer's row glows as strongly as the color which the view animates on it is bright. */
+.table-view.offer-table .table-row-cell:new-offer:even {
+    -fx-background-color: -bs-color-background-row-even, ladder(-bs-new-offer-glow, transparent 0%, -bs-color-row-new-offer 100%);
+    -fx-background-insets: 0;
+}
+.table-view.offer-table .table-row-cell:new-offer:odd {
+    -fx-background-color: -bs-color-background-row-odd, ladder(-bs-new-offer-glow, transparent 0%, -bs-color-row-new-offer 100%);
+    -fx-background-insets: 0;
+}
+.table-view.offer-table .table-row-cell:new-offer .table-cell {
+    -fx-background-color: transparent;
+    -fx-border-color: transparent;
+}
+
+/* The hover stays with an offer while the book moves its rows, so the row under the pointer keeps its plain colors
+   and :linked marks the hovered offer. */
+.offer-book-card .table-view.offer-table .table-row-cell:hover:even {
+    -fx-background-color: -bs-color-background-row-even;
+}
+.offer-book-card .table-view.offer-table .table-row-cell:hover:odd {
+    -fx-background-color: -bs-color-background-row-odd;
+}
+.offer-book-card .table-view.offer-table .table-row-cell:hover:even .table-cell {
+    -fx-background-color: -bs-color-background-row-even;
+    -fx-border-color: -bs-color-background-row-even;
+}
+.offer-book-card .table-view.offer-table .table-row-cell:hover:odd .table-cell {
+    -fx-background-color: -bs-color-background-row-odd;
+    -fx-border-color: -bs-color-background-row-odd;
+}
+
+/* The row of the offer in focus, and the selected row which keeps it there, take the hover tint and a bar on the left edge. */
+.offer-book-card .table-view.offer-table .table-row-cell:filled:linked,
+.offer-book-card .table-view.offer-table .table-row-cell:filled:selected {
+    -fx-background-color: -bs-color-background-row-hover;
+}
+.offer-book-card .table-view.offer-table .table-row-cell:filled:linked .table-cell,
+.offer-book-card .table-view.offer-table .table-row-cell:filled:selected .table-cell {
+    -fx-background: -bs-color-background-row-hover;
+    -fx-background-color: -bs-color-background-row-hover;
+    -fx-border-color: transparent;
+}
+.offer-book-card .table-view.offer-table .table-row-cell:linked .table-cell.first-column,
+.offer-book-card .table-view.offer-table .table-row-cell:filled:selected .table-cell.first-column {
+    -fx-background-color: -bs-color-row-linked-bar, -bs-color-background-row-hover;
+    -fx-background-insets: 0, 0 0 0 2;
+}
+
+.offer-book-card .table-view.offer-table .table-row-cell .table-cell .offer-percent {
+    -fx-text-fill: -bs-rd-font-lighter;
+    -fx-font-size: 0.885em;
+    -fx-padding: 0 0 0 8;
+}
+
+.offer-book-card .table-view.offer-table .table-row-cell .table-cell .offer-instant-tag {
+    -fx-text-fill: -bs-rd-font-lighter;
+    -fx-font-size: 11px;
+    -fx-border-color: -bs-offer-card-border;
+    -fx-border-radius: 3;
+    -fx-padding: 0 5 0 5;
+}
+
+.offer-table .offer-terms-icon {
+    -fx-fill: -bs-rd-font-lighter;
+}
+
+/* The card with an offer's payment details and terms: a tooltip drawn inside the view, so that it stays in the window. */
+.offer-terms-card {
+    -fx-background-color: -bs-context-menu-background;
+    -fx-border-color: -bs-color-border-form-field;
+    -fx-border-radius: 6;
+}
+
+.offer-terms-card .label {
+    -fx-text-fill: -bs-text-color;
+}
+
+.offer-terms-card .offer-terms-more {
+    -fx-text-fill: -bs-rd-font-lighter;
+    -fx-padding: 4 0 0 0;
+}
+
 .offer-table-top {
     -fx-background-color: -bs-color-background-pane;
     -fx-padding: 15 15 5 15;
@@ -2325,9 +2849,10 @@ textfield */
 }
 
 .offer-table-top .jfx-button {
-    -fx-pref-width: 300px;
-    -fx-min-height: 35px;
-    -fx-padding: 5 25 5 25;
+    -fx-pref-width: 260px;
+    -fx-min-height: 30px;
+    -fx-max-height: 30px;
+    -fx-padding: 0 25 0 25;
 }
 
 /*******************************************************************************
@@ -2380,10 +2905,6 @@ textfield */
  * Images                                                                      *
  *                                                                             *
  ******************************************************************************/
-.qr-code {
-    -fx-cursor: hand;
-}
-
 .qr-code-pane {
     -fx-effect: dropshadow(gaussian, rgba(0, 0, 0, 0.2), 12, 0, 0, 3);
 }
@@ -2515,14 +3036,6 @@ textfield */
     -jfx-rippler-fill: none;
 }
 
-.tab:disabled .jfx-rippler {
-    -jfx-rippler-fill: none !important;
-}
-
-.tab:disabled .tab-label {
-    -fx-cursor: default !important;
-}
-
 .jfx-tab-pane .headers-region .tab .tab-container .tab-close-button > .jfx-svg-glyph {
     -fx-shape: "M810 274l-238 238 238 238-60 60-238-238-238 238-60-60 238-238-238-238 60-60 238 238 238-238z";
     -jfx-size: 9;
@@ -2561,10 +3074,9 @@ textfield */
     -fx-cursor: hand;
 }
 
-/* heading label-tab sits flush with the content's left inset (no leading tab pad);
-   no top pad so the regular tabs set the header height (divider matches label-less headers) */
-.jfx-tab-pane .headers-region .tab:disabled .tab-container .tab-label {
-    -fx-padding: 0 14 8 0;
+.jfx-tab-pane .headers-region .unread-trade-chat-tab .tab-container .tab-label {
+    -fx-content-display: right;
+    -fx-graphic-text-gap: 0;
 }
 
 .jfx-tab-pane .depth-container {
@@ -2620,6 +3132,20 @@ textfield */
 .table-scroll-pane > .viewport,
 .table-scroll-pane > .corner {
     -fx-background-color: transparent;
+}
+
+/* the horizontal bar is the bottom of the rounded card */
+.table-scroll-pane > .scroll-bar:horizontal,
+.table-scroll-pane > .scroll-bar:horizontal .track,
+.table-scroll-pane > .scroll-bar:horizontal .track-background {
+    -fx-background-radius: 0 0 10 10;
+    -fx-border-radius: 0 0 10 10;
+}
+
+/* opaque lane keeps horizontally scrolling cells from showing through the pinned vertical bar */
+.table-scroll-pane .table-view > .virtual-flow > .scroll-bar:vertical {
+    -fx-background-color: -bs-background-color;
+    -fx-background-insets: 0;
 }
 
 /* validation */
@@ -2701,18 +3227,37 @@ textfield */
 }
 
 .toggle-button-no-slider {
+    -fx-background-color: -bs-color-gray-bbb;
     -fx-background-radius: 999;
     -fx-border-radius: 999;
-    -fx-border-width: 1px;
-    -fx-border-color: -bs-color-border-form-field;
     -fx-background-insets: 0;
-    -fx-pref-height: 36px;
+    -fx-text-fill: -bs-rd-font-dark-gray;
+    -fx-padding: 5 14 5 14;
+    -fx-pref-height: 33px;
     -fx-focus-color: transparent;
     -fx-faint-focus-color: transparent;
+    -fx-cursor: hand;
 }
 
-.toggle-button-no-slider:hover {
-    -fx-cursor: hand;
+.toggle-button-no-slider .glyph-icon {
+    -fx-fill: -bs-rd-font-dark-gray;
+}
+
+.toggle-button-no-slider:hover, .toggle-button-no-slider:focus-visible {
+    -fx-background-color: derive(-bs-color-gray-2, -10%);
+}
+
+.toggle-button-no-slider:selected {
+    -fx-background-color: -bs-blue-transparent;
+    -fx-text-fill: -bs-hero-primary;
+}
+
+.toggle-button-no-slider:selected .glyph-icon {
+    -fx-fill: -bs-hero-primary;
+}
+
+.toggle-button-no-slider:selected:hover, .toggle-button-no-slider:selected:focus-visible {
+    -fx-background-color: derive(-bs-blue-transparent, -15%);
 }
 
 #trade-fee-textfield {
@@ -2722,7 +3267,7 @@ textfield */
 
 /* Open Offer */
 .offer-disabled .label {
-    -fx-text-fill: -bs-color-gray-3;
+    -fx-text-fill: -bs-color-table-cell-disabled;
 }
 
 /* OfferBook */
@@ -2775,7 +3320,7 @@ textfield */
 }
 
 .fiat-currency-badge {
-    -fx-background-color: -bs-color-primary;
+    -fx-background-color: -bs-color-green-5;
     -fx-background-radius: 50%;
 }
 
@@ -2951,6 +3496,12 @@ textfield */
     -fx-translate-y: -2;
 }
 
+/* offer view heading on the tab header: starts at the content's left inset and shares the tabs' bottom and side pad */
+.offer-view-label {
+    -fx-font-size: 1.235em;
+    -fx-padding: 0 14 8 15;
+}
+
 /* FundWalletInfoWindow */
 .fund-info-note {
     -fx-font-size: 0.923em;
@@ -3002,6 +3553,13 @@ textfield */
 }
 
 /* message-list-view*/
+#message-list-view .selectable-label,
+#message-list-view .selectable-label .scroll-pane,
+#message-list-view .selectable-label .scroll-pane .viewport,
+#message-list-view .selectable-label .content {
+    -fx-border-width: 0;
+}
+
 #message-list-view.list-view:focused > .virtual-flow > .clipped-container > .sheet > .list-cell:filled:selected {
     -fx-background-color: transparent;
 }
@@ -3022,14 +3580,26 @@ textfield */
     -fx-background-color: transparent;
 }
 
+/* float the new messages button above the chat */
+.jfx-button.chat-new-messages-button {
+    -fx-background-color: -bs-rd-message-bubble-other;
+    -fx-padding: 0 15 0 15;
+    -fx-effect: dropshadow(gaussian, rgba(15, 23, 42, 0.28), 8, 0, 0, 2);
+}
+
+.jfx-button.chat-new-messages-button:hover, .jfx-button.chat-new-messages-button:focus-visible {
+    -fx-background-color: derive(-bs-rd-message-bubble-other, -6%);
+}
+
 #message-list-view.list-cell {
     -fx-padding: 0.25em 0.583em 0.25em 0.583em;
 }
 
 #message-list-view.list-view {
-    -fx-background-color: transparent;
-    -fx-background-insets: 0, 1;
-    -fx-padding: 1;
+    -fx-background-color: -bs-rd-chat-background;
+    -fx-background-insets: 0;
+    -fx-border-width: 0;
+    -fx-padding: 0;
     -fx-background-image: url("../../images/chatbg_light.png");
     -fx-background-repeat: repeat;
     -fx-background-position: 0 0;
@@ -3037,15 +3607,42 @@ textfield */
 }
 
 #message-list-view.list-view:focused {
-    -fx-background-color: transparent;
-    -fx-background-insets: 0, 1;
-    -fx-padding: 1;
+    -fx-background-color: -bs-rd-chat-background;
+    -fx-background-insets: 0;
+    -fx-padding: 0;
+}
+
+#message-list-view.list-view:input-visible {
+    -fx-border-color: -bs-rd-separator;
+    -fx-border-width: 0 0 1 0;
+}
+
+#message-list-view .scroll-bar,
+#message-list-view .scroll-bar .track,
+#message-list-view .scroll-bar .track-background {
+    -fx-background-color: -bs-rd-chat-background;
+    -fx-border-color: -bs-rd-chat-background;
 }
 
 /* bubble */
+.chat-bubble-arrow {
+    -fx-min-width: 16;
+    -fx-pref-width: 16;
+    -fx-max-width: 16;
+    -fx-min-height: 22;
+    -fx-pref-height: 22;
+    -fx-max-height: 22;
+    -fx-background-repeat: no-repeat;
+    -fx-scale-shape: false;
+    -fx-position-shape: false;
+}
+
 #message-bubble-green {
-    -fx-background-color: -bs-color-primary;
+    -fx-background-color: -bs-rd-message-bubble-system;
     -fx-background-radius: 10 10 10 10;
+    -fx-border-color: -bs-rd-message-bubble-system-border;
+    -fx-border-radius: 10 10 10 10;
+    -fx-border-width: 1;
 }
 
 #message-bubble-blue {
@@ -3054,12 +3651,12 @@ textfield */
 }
 
 #message-bubble-grey {
-    -fx-background-color: -bs-color-gray-3;
+    -fx-background-color: -bs-rd-message-bubble-other;
     -fx-background-radius: 10 10 10 10;
 }
 
 .attachment-icon {
-    -fx-text-fill: -bs-background-color;
+    -fx-text-fill: white;
     -fx-cursor: hand;
 }
 
@@ -3153,11 +3750,136 @@ textfield */
     -fx-opacity: 0.55;
 }
 
-#charts .default-color0.chart-area-symbol {
-    -fx-background-color: -bs-buy, -bs-background-color;
+.deviation-scale-label:market {
+    -fx-text-fill: -bs-text-color;
 }
 
-#charts .default-color1.chart-area-symbol, #charts-dao .default-color0.chart-area-symbol {
+/* the pinned scale of an empty book and its volume title hide in place, which keeps the plot where it is */
+.chart-pane:empty #charts .axis {
+    -fx-tick-label-fill: transparent;
+}
+
+.chart-pane:empty #charts .axisy {
+    -fx-border-color: transparent; /* the volume axis line, which the light theme draws */
+}
+
+.chart-pane:empty #charts .axisy .axis-label {
+    -fx-text-fill: transparent;
+}
+
+.chart-pane:empty .axis-tick-mark, .chart-pane:empty .chart-vertical-zero-line, .chart-pane:empty .chart-horizontal-grid-line {
+    -fx-stroke: transparent;
+}
+
+/* Focus on the depth chart: a marker on the offer's step, a guide, chips on both scales and a label.
+   The side sets the color, which stays neutral for a bare price. */
+.chart-focus {
+    -bs-chart-focus: -bs-chart-chip-neutral;
+}
+
+.chart-focus.bid {
+    -bs-chart-focus: -bs-buy;
+}
+
+.chart-focus.ask {
+    -bs-chart-focus: -bs-sell;
+}
+
+.chart-focus-halo {
+    -fx-fill: -bs-chart-focus;
+    -fx-opacity: 0.22;
+}
+
+.chart-focus-dot {
+    -fx-fill: -bs-chart-focus;
+    -fx-stroke: -bs-background-color;
+    -fx-stroke-width: 2;
+}
+
+.chart-focus-guide {
+    -fx-stroke: -bs-chart-focus;
+    -fx-stroke-dash-array: 3 3;
+    -fx-opacity: 0.85;
+}
+
+.chart-focus.gap .chart-focus-guide {
+    -fx-stroke: -bs-rd-font-lighter;
+    -fx-opacity: 0.7;
+}
+
+/* the ring which grows and fades around the dot on a new offer's step corner */
+.chart-new-offer-ring {
+    -fx-fill: transparent;
+    -fx-stroke: -bs-chart-focus;
+    -fx-stroke-width: 2;
+}
+
+.chart-focus-chip {
+    -fx-background-color: -bs-chart-focus;
+    -fx-background-radius: 3;
+    -fx-text-fill: white;
+    -fx-font-size: 10.5px;
+    -fx-padding: 0 7 0 7;
+    -fx-alignment: center;
+}
+
+/* a darker green keeps the white text legible on buy chips */
+.chart-focus.bid .chart-focus-chip {
+    -fx-background-color: derive(-bs-chart-focus, -25%);
+}
+
+.chart-focus-label {
+    -fx-background-color: -bs-color-background-pane;
+    -fx-background-radius: 4;
+    -fx-border-color: -bs-offer-card-border;
+    -fx-border-radius: 4;
+    -fx-padding: 6 9 6 9;
+}
+
+.chart-focus-label .label {
+    -fx-text-fill: -bs-rd-font-lighter;
+    -fx-font-size: 11px;
+}
+
+.chart-focus-label .chart-focus-amount {
+    -fx-text-fill: -bs-text-color;
+    -fx-font-size: 12px;
+}
+
+/* the outline in the page color keeps the grid lines off the note's letters */
+.chart-empty-note {
+    -fx-fill: -bs-rd-font-lighter;
+    -fx-font-size: 12.5px;
+    -fx-stroke: -bs-content-background-gray;
+    -fx-stroke-width: 3;
+    -fx-stroke-type: outside;
+}
+
+.chart-empty-book .label {
+    -fx-text-fill: -bs-rd-font-lighter;
+    -fx-font-size: 12px;
+}
+
+.chart-empty-book .chart-empty-title {
+    -fx-text-fill: -bs-text-color;
+    -fx-font-size: 14px;
+    -fx-padding: 0 0 4 0;
+}
+
+.chart-empty-book .hyperlink {
+    -fx-font-size: 12px;
+    -fx-padding: 0;
+}
+
+.chart-empty-book .hyperlink.buy {
+    -fx-text-fill: -bs-buy;
+}
+
+.chart-empty-book .hyperlink.sell {
+    -fx-text-fill: -bs-sell;
+}
+
+#charts-dao .default-color0.chart-area-symbol {
     -fx-background-color: -bs-sell, -bs-background-color;
 }
 
@@ -3249,47 +3971,47 @@ textfield */
 }
 
 #charts-legend-toggle0 {
-    -jfx-toggle-color: -bs-chart-dao-line1
+    -bs-pill-toggle-color: -bs-chart-dao-line1;
 }
 
 #charts-legend-toggle1 {
-    -jfx-toggle-color: -bs-chart-dao-line2;
+    -bs-pill-toggle-color: -bs-chart-dao-line2;
 }
 
 #charts-legend-toggle2 {
-    -jfx-toggle-color: -bs-chart-dao-line3;
+    -bs-pill-toggle-color: -bs-chart-dao-line3;
 }
 
 #charts-legend-toggle3 {
-    -jfx-toggle-color: -bs-chart-dao-line4;
+    -bs-pill-toggle-color: -bs-chart-dao-line4;
 }
 
 #charts-legend-toggle4 {
-    -jfx-toggle-color: -bs-chart-dao-line5;
+    -bs-pill-toggle-color: -bs-chart-dao-line5;
 }
 
 #charts-legend-toggle5 {
-    -jfx-toggle-color: -bs-chart-dao-line6;
+    -bs-pill-toggle-color: -bs-chart-dao-line6;
 }
 
 #charts-legend-toggle6 {
-    -jfx-toggle-color: -bs-chart-dao-line7;
+    -bs-pill-toggle-color: -bs-chart-dao-line7;
 }
 
 #charts-legend-toggle7 {
-    -jfx-toggle-color: -bs-chart-dao-line8;
+    -bs-pill-toggle-color: -bs-chart-dao-line8;
 }
 
 #charts-legend-toggle8 {
-    -jfx-toggle-color: -bs-chart-dao-line9;
+    -bs-pill-toggle-color: -bs-chart-dao-line9;
 }
 
 #charts-legend-toggle9 {
-    -jfx-toggle-color: -bs-chart-dao-line10;
+    -bs-pill-toggle-color: -bs-chart-dao-line10;
 }
 
 #charts-legend-toggle10 {
-    -jfx-toggle-color: -bs-chart-dao-line11;
+    -bs-pill-toggle-color: -bs-chart-dao-line11;
 }
 
 #charts-dao .chart-series-line {
@@ -3324,6 +4046,11 @@ textfield */
  * Highlight buttons                                                                                                  *
  *                                                                                                                  *
  ********************************************************************************************************************/
+/* keep mouse focus from tinting highlight buttons after a popup closes */
+#buy-button-big, #buy-button, #sell-button-big, #sell-button {
+    -jfx-disable-visual-focus: true;
+}
+
 #buy-button-big {
     -fx-font-size: 1em;
     -fx-background-color: -bs-buy;
@@ -3336,8 +4063,20 @@ textfield */
 }
 
 #buy-button-big:hover, #buy-button:hover,
-#buy-button-big:focused, #buy-button:focused {
+#buy-button-big:focus-visible, #buy-button:focus-visible {
     -fx-background-color: derive(-bs-buy, -10%);
+}
+
+/* single color Monero mark for colored buttons */
+.monero-mark {
+    -fx-shape: "M12 0C5.365 0 0 5.373 0 12.015c0 1.335.228 2.607.618 3.81h3.577V5.729L12 13.545l7.805-7.815v10.095h3.577c.389-1.203.618-2.475.618-3.81C24 5.375 18.635 0 12 0m-1.788 15.307-3.417-3.421v6.351H1.758C3.87 21.689 7.678 24 12 24s8.162-2.311 10.245-5.764h-5.04v-6.351l-3.386 3.421-1.788 1.79-1.814-1.79z";
+    -fx-background-color: -bs-white;
+    -fx-min-width: 18px;
+    -fx-pref-width: 18px;
+    -fx-max-width: 18px;
+    -fx-min-height: 18px;
+    -fx-pref-height: 18px;
+    -fx-max-height: 18px;
 }
 
 #copy-button-thin {
@@ -3360,7 +4099,7 @@ textfield */
 }
 
 #sell-button-big:hover, #sell-button:hover,
-#sell-button-big:focused, #sell-button:focused {
+#sell-button-big:focus-visible, #sell-button:focus-visible {
     -fx-background-color: derive(-bs-sell, -10%);
 }
 
@@ -3373,6 +4112,23 @@ textfield */
 .action-button:disabled, #sell-button:disabled, #buy-button:disabled {
     -fx-background-color: -bs-color-gray-0;
     -fx-text-fill: -bs-rd-font-dark-gray;
+}
+
+.action-button.busy-button:busy {
+    -fx-background-color: -bs-color-background-form-field;
+    -fx-text-fill: -bs-text-color;
+    -fx-opacity: 1;
+    -fx-cursor: default;
+}
+
+.busy-button .busyanimation,
+.busy-button .label {
+    -fx-opacity: 1;
+}
+
+.busy-button .busyanimation .arc {
+    -fx-stroke: -bs-hero-primary;
+    -fx-stroke-width: 2;
 }
 
 /********************************************************************************************************************
@@ -3416,7 +4172,7 @@ textfield */
     -fx-background-insets: 44;
     -fx-background-radius: 8;
     -fx-border-radius: 8;
-    -fx-effect: dropshadow(gaussian, -bs-text-color-dropshadow-light-mode, 44, 0, 0, 0);
+    -fx-effect: dropshadow(gaussian, -bs-popup-shadow-light-mode, 28, 0, 0, 2);
 }
 
 .notification-popup-bg, .peer-info-popup-bg {
@@ -3424,9 +4180,19 @@ textfield */
     -fx-text-fill: -bs-rd-font-dark;
     -fx-background-color: -bs-color-background-popup;
     -fx-background-insets: 44;
-    -fx-effect: dropshadow(gaussian, -bs-text-color-dropshadow-light-mode, 44, 0, 0, 0);
+    -fx-effect: dropshadow(gaussian, -bs-popup-shadow-light-mode, 28, 0, 0, 2);
     -fx-background-radius: 8;
     -fx-border-radius: 8;
+}
+
+/* trim the notification's top and right shadow margins at the app boundary */
+.notification-popup-bg {
+    -fx-background-insets: 10 10 44 44;
+}
+
+/* an RTL root is mirrored, so the trimmed side is the logical left */
+.notification-popup-bg:dir(rtl) {
+    -fx-background-insets: 10 44 44 10;
 }
 
 .popup-bg-top {
@@ -3438,7 +4204,15 @@ textfield */
 }
 
 .popup-dropshadow {
-    -fx-effect: dropshadow(gaussian, -bs-text-color-dropshadow, 20, 0, 0, 0);
+    -fx-effect: dropshadow(gaussian, -bs-popup-shadow, 28, 0, 0, 2);
+}
+
+/* nested prompts keep a visible edge where the dark theme's shadow does not show, drawn as a
+   background layer because a border would add to the content insets */
+.popup-bg.popup-nested {
+    -fx-background-color: -bs-popup-nested-border, -bs-color-background-popup-blur;
+    -fx-background-insets: 44, 45;
+    -fx-background-radius: 8, 7;
 }
 
 /* Scroll shell for popups capped to the default window size (Overlay#constrainToScreen) */
@@ -3465,8 +4239,20 @@ textfield */
     -fx-effect: null;
 }
 
+.popup-scroll-shell.notification-popup-bg {
+    -fx-background-color: -bs-color-background-popup;
+    -fx-effect: dropshadow(gaussian, -bs-popup-shadow-light-mode, 12, 0, 0, 0);
+}
+
+/* the shell paints the card at its edge, so the nested edge follows it there */
+.popup-scroll-shell.popup-nested {
+    -fx-background-insets: 0, 1;
+}
+
+/* keep compact popup shadows inside their narrower transparent margins */
+.grid-pane.popup-dropshadow,
 .popup-scroll-shell.popup-dropshadow {
-    -fx-effect: dropshadow(gaussian, -bs-text-color-dropshadow, 20, 0, 0, 0);
+    -fx-effect: dropshadow(gaussian, -bs-popup-shadow, 12, 0, 0, 0);
 }
 
 /* inside the capped shell, keep the standard grid-pane inset from the visible card edge (35 padding - 10 bg insets) */
@@ -3572,6 +4358,10 @@ textfield */
 
 .hero-feature-icon {
     -fx-fill: -hero-accent;
+}
+
+.hero-feature-icon-box .chat-icon {
+    -fx-stroke: -hero-accent;
 }
 
 .hero-feature-title {
@@ -3715,26 +4505,34 @@ textfield */
 }
 
 .my-message {
-    -fx-text-fill: -bs-background-color;
+    -fx-text-fill: white;
 }
 
 .my-message.label .glyph-icon {
-    -fx-fill: -bs-background-color;
+    -fx-fill: white;
+}
+
+/* invert the selection since the accent matches the bubble */
+.my-message.text-area:focused {
+    -fx-highlight-fill: white;
+    -fx-highlight-text-fill: -bs-rd-message-bubble;
+}
+
+.message.label,
+.my-message.label {
+    -fx-opacity: 0.6;
+}
+
+.message.label:hover,
+.message.label:focused,
+.my-message.label:hover,
+.my-message.label:focused {
+    -fx-opacity: 1;
 }
 
 .message-header {
     -fx-text-fill: -bs-color-gray-6;
     -fx-font-size: 0.846em;
-}
-
-.my-message-header {
-    -fx-text-fill: -bs-rd-message-bubble;
-    -fx-fill: -bs-rd-message-bubble;
-    -fx-font-size: 0.846em;
-}
-
-.dispute-chat-border {
-    -fx-background-color: -bs-support-chat-background;
 }
 
 /********************************************************************************************************************
@@ -3885,7 +4683,11 @@ textfield */
 }
 
 .status-icon {
-    -fx-text-fill: -fx-faint-focus-color;
+    -fx-text-fill: -bs-color-gray-6;
+}
+
+.status-icon.error-text {
+    -fx-text-fill: -bs-rd-error-red;
 }
 
 /********************************************************************************************************************
@@ -3994,3 +4796,149 @@ textfield */
 .popup-with-input {
     -fx-background-color: -bs-color-background-popup-input;
 }
+
+/* Confirmation and payment instruction popups */
+.review-popup {
+    -fx-font-size: 14px;
+    -review-red: #d73030;
+    -review-green: #3ea34a;
+    -review-amber: #c98a1c;
+    -review-gated-background: #e7eaef;
+    -review-gated-text: #53657f;
+}
+.review-popup.hero-accent-green, .review-popup .hero-accent-green { -hero-accent: -review-green; }
+.review-popup.hero-accent-amber, .review-popup .hero-accent-amber { -hero-accent: -review-amber; }
+.review-popup.hero-accent-red, .review-popup .hero-accent-red {
+    -hero-accent: -review-red;
+    -hero-accent-strong: rgba(215, 48, 48, 0.20);
+    -hero-accent-faint: rgba(215, 48, 48, 0.07);
+}
+.review-popup .confirm-send-icon {
+    -fx-background-color: linear-gradient(to bottom right, -hero-accent-strong, -hero-accent-faint);
+}
+.review-popup .confirm-send-icon .glyph-icon { -fx-fill: -hero-accent; }
+.review-popup .confirm-send-title { -fx-font-size: 16px; }
+.review-popup .confirm-send-fiat { -fx-font-size: 14px; }
+.review-popup .confirm-send-sheet {
+    -fx-background-radius: 8;
+    -fx-border-radius: 8;
+    -fx-padding: 14 18;
+    -fx-spacing: 12;
+}
+.review-popup .confirm-send-row-label,
+.review-popup .confirm-send-row-value { -fx-font-size: 13px; }
+.review-popup .confirm-send-row-fiat { -fx-font-size: 12px; }
+.review-popup .confirm-send-address { -fx-font-size: 12.5px; }
+.review-popup .review-mono { -fx-font-family: "IBM Plex Mono"; -fx-font-size: 12.5px; -fx-text-fill: -bs-text-color; }
+.review-popup .review-name { -fx-font-size: 15px; -fx-font-family: "IBM Plex Sans Medium"; -fx-text-fill: -bs-text-color; }
+.review-popup .review-amount-number { -fx-fill: -bs-text-color; -fx-font-family: "IBM Plex Sans Medium"; }
+.review-popup .review-amount-currency { -fx-fill: -bs-color-gray-6; -fx-font-family: "IBM Plex Sans Medium"; }
+.review-popup .review-hero-amount .review-amount-number { -fx-font-size: 28px; }
+.review-popup .review-hero-amount .review-amount-currency { -fx-font-size: 20px; }
+.review-popup .review-strip-amount .review-amount-number { -fx-font-size: 22px; }
+.review-popup .review-strip-amount .review-amount-currency { -fx-font-size: 16px; }
+.review-popup .review-small-amount .review-amount-number { -fx-font-size: 16px; }
+.review-popup .review-small-amount .review-amount-currency { -fx-font-size: 13px; }
+.review-popup .review-footer { -fx-font-size: 12.5px; -fx-text-fill: -bs-color-gray-6; }
+.review-popup .review-footer-icon { -fx-fill: -bs-color-gray-6; }
+.review-popup .action-button { -fx-font-family: "IBM Plex Sans Medium"; -fx-font-size: 14px; -fx-min-height: 40; -fx-padding: 8 28; }
+.review-popup .confirm-send-cancel { -fx-font-size: 13px; -fx-min-height: 36; }
+.review-popup .review-danger { -fx-background-color: -review-red; }
+.review-popup .review-danger:hover { -fx-background-color: derive(-review-red, -10%); }
+.review-popup .action-button-gated:disabled {
+    -fx-opacity: 1;
+    -fx-background-color: -review-gated-background;
+    -fx-text-fill: -review-gated-text;
+}
+.review-popup .review-dont-show { -fx-font-size: 13px; -fx-text-fill: -bs-color-gray-6; }
+.review-popup .review-acknowledgement { -fx-font-size: 13.5px; -fx-text-fill: -bs-text-color; }
+.review-popup .hero-header-title { -fx-font-size: 19.5px; }
+.review-popup .hero-header-subtitle { -fx-font-size: 13px; }
+.review-popup .hero-feature-title { -fx-font-size: 14px; -fx-text-fill: -bs-text-color; }
+.review-popup .hero-feature-body { -fx-font-size: 13.5px; }
+.review-popup .hero-feature-row { -fx-padding: 12 20; }
+.review-popup .review-callout {
+    -fx-background-color: -hero-accent-faint;
+    -fx-border-color: -hero-accent-border;
+    -fx-background-radius: 8;
+    -fx-border-radius: 8;
+    -fx-padding: 14 16;
+    -fx-spacing: 14;
+}
+.review-popup .review-callout.hero-accent-amber { -hero-accent-border: rgba(248, 178, 73, 0.30); }
+.review-popup .review-callout.hero-accent-purple { -hero-accent-border: rgba(126, 87, 194, 0.30); }
+.review-popup .review-callout .hero-feature-body { -fx-font-size: 13px; }
+.review-popup .review-callout .hero-feature-icon-box,
+.review-popup .review-compact-rows .hero-feature-icon-box {
+    -fx-min-width: 36; -fx-pref-width: 36; -fx-max-width: 36;
+    -fx-min-height: 36; -fx-pref-height: 36; -fx-max-height: 36;
+}
+.review-popup .review-callout .hero-feature-icon,
+.review-popup .review-compact-rows .hero-feature-icon { -fx-font-size: 18px; }
+.review-popup .review-copy-value {
+    -fx-background-color: -bs-confirm-sheet-background;
+    -fx-border-color: -bs-offer-card-border;
+    -fx-background-radius: 6;
+    -fx-border-radius: 6;
+    -fx-padding: 4 9;
+}
+.review-popup .review-callout .review-copy-value { -fx-background-color: -bs-color-background-popup-blur; -fx-padding: 5 10; }
+.review-popup .review-compact-rows .hero-feature-row { -fx-padding: 12 4; -fx-spacing: 14; }
+.review-popup .review-compact-rows .hero-feature-body { -fx-font-size: 13px; }
+.review-popup .review-restore-sheet { -fx-padding: 6 4; -fx-spacing: 0; }
+.review-popup .review-restore-sheet .hero-feature-row { -fx-padding: 10 14; }
+.review-popup .review-restore-sheet .hero-feature-icon-box {
+    -fx-min-width: 38; -fx-pref-width: 38; -fx-max-width: 38;
+    -fx-min-height: 38; -fx-pref-height: 38; -fx-max-height: 38;
+}
+.review-popup .review-restore-sheet .hero-feature-icon { -fx-font-size: 18px; }
+.review-popup .review-strip,
+.review-popup .review-timeline {
+    -fx-background-color: -bs-confirm-sheet-background;
+    -fx-border-color: -bs-offer-card-border;
+    -fx-background-radius: 8;
+    -fx-border-radius: 8;
+    -fx-padding: 12 16;
+}
+.review-popup .review-strip-label { -fx-font-size: 12.5px; -fx-text-fill: -bs-color-gray-6; }
+.review-popup .review-pill {
+    -fx-background-color: -hero-accent-faint;
+    -fx-background-radius: 999;
+    -fx-padding: 3 10;
+    -fx-font-size: 12.5px;
+    -fx-font-family: "IBM Plex Sans Medium";
+    -fx-text-fill: -hero-accent;
+}
+.review-popup .review-pill .glyph-icon { -fx-fill: -hero-accent; }
+.review-popup .review-info-buttons .button { -fx-font-size: 13px; -fx-min-height: 36; -fx-padding: 6 28; }
+.review-popup .review-track { -fx-background-color: -bs-offer-card-border; -fx-background-radius: 4; }
+.review-popup .review-track-fill { -fx-background-color: linear-gradient(to right, -hero-accent-strong, -hero-accent); -fx-background-radius: 4; }
+.review-popup .review-track-mid { -fx-background-color: -bs-color-background-popup-blur; }
+.review-popup .review-track-marker {
+    -fx-background-color: -bs-color-background-popup-blur;
+    -fx-background-radius: 7;
+    -fx-border-color: -hero-accent;
+    -fx-border-width: 3;
+    -fx-border-radius: 7;
+}
+.review-popup .review-time-left { -fx-font-size: 20px; -fx-font-family: "IBM Plex Sans Medium"; -fx-text-fill: -bs-text-color; }
+.review-popup .review-timeline-caption { -fx-font-size: 12px; -fx-text-fill: -bs-color-gray-6; }
+.review-popup .review-count { -fx-fill: -bs-text-color; -fx-font-family: "IBM Plex Sans Medium"; }
+.review-popup .review-subtitle-text { -fx-fill: -bs-color-gray-6; -fx-font-size: 14px; }
+.review-popup .review-scroll,
+.review-popup .review-scroll > .viewport { -fx-background-color: transparent; -fx-padding: 0; }
+/* the inner borders are outside the text area's insets, so its auto height would leave the text scrollable by their width */
+.review-popup .selectable-label .scroll-pane,
+.review-popup .selectable-label .content { -fx-border-width: 0; }
+
+.review-popup .jfx-check-box .box {
+    -fx-pref-width: 16;
+    -fx-pref-height: 16;
+    -fx-border-radius: 3;
+    -fx-border-width: 1.5;
+}
+
+.review-popup.hero-accent-amber .review-track-fill { -fx-background-color: linear-gradient(to right, rgba(248, 178, 73, 0.55), -hero-accent); }
+.review-popup.hero-accent-red .review-track-fill { -fx-background-color: linear-gradient(to right, rgba(215, 48, 48, 0.55), -hero-accent); }
+
+.review-popup .review-strong-value { -fx-font-family: "IBM Plex Sans Medium"; }

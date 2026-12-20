@@ -21,6 +21,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import com.google.inject.Inject;
 import com.google.inject.name.Named;
+import haveno.common.ThreadUtils;
 import haveno.common.UserThread;
 import haveno.common.crypto.PubKeyRing;
 import haveno.common.crypto.PubKeyRingProvider;
@@ -55,7 +56,6 @@ import haveno.core.xmr.wallet.XmrWalletService;
 import haveno.desktop.Navigation;
 import haveno.desktop.common.model.ActivatableDataModel;
 import haveno.desktop.main.MainView;
-import haveno.desktop.main.overlays.notifications.NotificationCenter;
 import haveno.desktop.main.overlays.popups.Popup;
 import haveno.desktop.main.overlays.windows.WalletPasswordWindow;
 import haveno.desktop.main.support.SupportView;
@@ -65,11 +65,16 @@ import haveno.desktop.util.GUIUtil;
 import haveno.network.p2p.P2PService;
 import java.math.BigInteger;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
+import javafx.beans.Observable;
+import javafx.beans.property.BooleanProperty;
 import javafx.beans.property.ObjectProperty;
+import javafx.beans.property.SimpleBooleanProperty;
 import javafx.beans.property.SimpleObjectProperty;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.beans.property.StringProperty;
@@ -77,6 +82,7 @@ import javafx.beans.value.ChangeListener;
 import javafx.collections.FXCollections;
 import javafx.collections.ListChangeListener;
 import javafx.collections.ObservableList;
+import javafx.collections.ObservableMap;
 import javax.annotation.Nullable;
 import lombok.Getter;
 import org.bitcoinj.core.Coin;
@@ -94,11 +100,13 @@ public class PendingTradesDataModel extends ActivatableDataModel {
     private final AccountAgeWitnessService accountAgeWitnessService;
     public final Navigation navigation;
     public final WalletPasswordWindow walletPasswordWindow;
-    private final NotificationCenter notificationCenter;
     private final OfferUtil offerUtil;
     private final CoinFormatter btcFormatter;
 
-    final ObservableList<PendingTradesListItem> list = FXCollections.observableArrayList();
+    final ObservableMap<String, Boolean> showPaymentDetailsEarly = FXCollections.observableHashMap();
+    private final Map<String, BooleanProperty> cancelBusyProperties = new HashMap<>(); // by trade id
+    final ObservableList<PendingTradesListItem> list = FXCollections.observableArrayList(
+            item -> new Observable[]{item.getTradeStatus()});
     private final ListChangeListener<Trade> tradesListChangeListener;
     private boolean isMaker;
 
@@ -109,7 +117,6 @@ public class PendingTradesDataModel extends ActivatableDataModel {
     @Getter
     private final TraderChatManager traderChatManager;
     public final Preferences preferences;
-    private boolean activated;
     private ChangeListener<Trade.State> tradeStateChangeListener;
     private Trade selectedTrade;
     @Getter
@@ -138,7 +145,6 @@ public class PendingTradesDataModel extends ActivatableDataModel {
                                   AccountAgeWitnessService accountAgeWitnessService,
                                   Navigation navigation,
                                   WalletPasswordWindow walletPasswordWindow,
-                                  NotificationCenter notificationCenter,
                                   OfferUtil offerUtil,
                                   CoreDisputesService disputesService,
                                   @Named(FormattingUtils.BTC_FORMATTER_KEY) CoinFormatter formatter) {
@@ -154,31 +160,23 @@ public class PendingTradesDataModel extends ActivatableDataModel {
         this.accountAgeWitnessService = accountAgeWitnessService;
         this.navigation = navigation;
         this.walletPasswordWindow = walletPasswordWindow;
-        this.notificationCenter = notificationCenter;
         this.offerUtil = offerUtil;
         this.disputesService = disputesService;
         this.btcFormatter = formatter;
 
         tradesListChangeListener = change -> onListChanged();
-        notificationCenter.setSelectItemByTradeIdConsumer(this::selectItemByTradeId);
     }
 
     @Override
     protected void activate() {
         tradeManager.getObservableList().addListener(tradesListChangeListener);
         onListChanged();
-        if (selectedItemProperty.get() != null)
-            notificationCenter.setSelectedTradeId(selectedItemProperty.get().getTrade().getId());
-
-        activated = true;
     }
 
     @Override
     protected void deactivate() {
         for (Trade trade : hiddenTrades) trade.stateProperty().removeListener(hiddenStateChangeListener);
         tradeManager.getObservableList().removeListener(tradesListChangeListener);
-        notificationCenter.setSelectedTradeId(null);
-        activated = false;
     }
 
     ///////////////////////////////////////////////////////////////////////////////////////////
@@ -189,18 +187,41 @@ public class PendingTradesDataModel extends ActivatableDataModel {
         doSelectItem(item);
     }
 
-    public void onPaymentSent(ResultHandler resultHandler, ErrorMessageHandler errorMessageHandler) {
-        Trade trade = getTrade();
+    public void onPaymentSent(Trade trade, ResultHandler resultHandler, ErrorMessageHandler errorMessageHandler) {
         checkNotNull(trade, "trade must not be null");
         checkArgument(trade instanceof BuyerTrade, "Check failed: trade instanceof BuyerTrade. Was: " + trade.getClass().getSimpleName());
         ((BuyerProtocol) tradeManager.getTradeProtocol(trade)).onPaymentSent(resultHandler, errorMessageHandler);
     }
 
-    public void onPaymentReceived(ResultHandler resultHandler, ErrorMessageHandler errorMessageHandler) {
-        Trade trade = getTrade();
+    public void onPaymentReceived(Trade trade, ResultHandler resultHandler, ErrorMessageHandler errorMessageHandler) {
         checkNotNull(trade, "trade must not be null");
         checkArgument(trade instanceof SellerTrade, "Trade must be instance of SellerTrade");
         ((SellerProtocol) tradeManager.getTradeProtocol(trade)).onPaymentReceived(resultHandler, errorMessageHandler);
+    }
+
+    public void onCancelRequested(Trade trade, ResultHandler resultHandler, ErrorMessageHandler errorMessageHandler) {
+        tradeManager.getTradeProtocol(trade).onCancelRequested(resultHandler, errorMessageHandler);
+        setCancelBusy(trade);
+    }
+
+    public void onCancelConfirmed(Trade trade, ResultHandler resultHandler, ErrorMessageHandler errorMessageHandler) {
+        tradeManager.getTradeProtocol(trade).onCancelConfirmed(resultHandler, errorMessageHandler);
+        setCancelBusy(trade);
+    }
+
+    public void onCancelDeclined(Trade trade) {
+        tradeManager.getTradeProtocol(trade).onCancelDeclined(() -> {}, errorMessage -> {});
+    }
+
+    // set while a cancel request or confirmation is being processed, kept across rebuilds of the trade's step view
+    public BooleanProperty getCancelBusyProperty(Trade trade) {
+        return cancelBusyProperties.computeIfAbsent(trade.getId(), id -> new SimpleBooleanProperty());
+    }
+
+    private void setCancelBusy(Trade trade) {
+        BooleanProperty busy = getCancelBusyProperty(trade);
+        busy.set(true);
+        ThreadUtils.execute(() -> UserThread.execute(() -> busy.set(false)), trade.getId()); // runs after the action on the trade's thread
     }
 
     public void onWithdrawRequest(String toAddress,
@@ -337,7 +358,7 @@ public class PendingTradesDataModel extends ActivatableDataModel {
                     list.clear();
                     list.addAll(tradeManager.getObservableList().stream()
                             .filter(trade -> isTradeShown(trade))
-                            .map(trade -> new PendingTradesListItem(trade, btcFormatter))
+                            .map(trade -> new PendingTradesListItem(trade, btcFormatter, showPaymentDetailsEarly))
                             .collect(Collectors.toList()));
 
                     // we sort by date, earliest first
@@ -364,14 +385,6 @@ public class PendingTradesDataModel extends ActivatableDataModel {
         }
     }
 
-    private void selectItemByTradeId(String tradeId) {
-        if (activated) {
-            synchronized (list) {
-                list.stream().filter(e -> e.getTrade().getId().equals(tradeId)).findAny().ifPresent(this::doSelectItem);
-            }
-        }
-    }
-
     private void doSelectItem(@Nullable PendingTradesListItem item) {
         UserThread.execute(() -> {
             if (selectedTrade != null)
@@ -384,14 +397,12 @@ public class PendingTradesDataModel extends ActivatableDataModel {
                     return;
                 }
 
-                String tradeId = selectedTrade.getId();
                 tradeStateChangeListener = (observable, oldValue, newValue) -> {
                     String makerDepositTxHash = selectedTrade.getMaker().getDepositTxHash();
                     String takerDepositTxHash = selectedTrade.getTaker().getDepositTxHash();
                     makerTxId.set(nullToEmptyString(makerDepositTxHash));
                     takerTxId.set(nullToEmptyString(takerDepositTxHash));
                     if (makerDepositTxHash != null || takerDepositTxHash != null) {
-                        notificationCenter.setSelectedTradeId(tradeId);
                         UserThread.execute(() -> selectedTrade.stateProperty().removeListener(tradeStateChangeListener));
                     }
                 };
@@ -408,12 +419,10 @@ public class PendingTradesDataModel extends ActivatableDataModel {
                 String takerDepositTxHash = selectedTrade.getTaker().getDepositTxHash();
                 makerTxId.set(nullToEmptyString(makerDepositTxHash));
                 takerTxId.set(nullToEmptyString(takerDepositTxHash));
-                notificationCenter.setSelectedTradeId(tradeId);
             } else {
                 selectedTrade = null;
                 makerTxId.set("");
                 takerTxId.set("");
-                notificationCenter.setSelectedTradeId(null);
             }
             selectedItemProperty.set(item);
         });

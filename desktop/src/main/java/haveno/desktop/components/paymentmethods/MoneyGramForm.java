@@ -32,7 +32,6 @@ import haveno.core.util.coin.CoinFormatter;
 import haveno.core.util.validation.InputValidator;
 import haveno.desktop.components.InputTextField;
 import haveno.desktop.util.GUIUtil;
-import haveno.desktop.util.Layout;
 import javafx.scene.control.Label;
 import javafx.scene.layout.FlowPane;
 import javafx.scene.layout.GridPane;
@@ -56,7 +55,7 @@ public class MoneyGramForm extends PaymentMethodForm {
         addCompactTopLabelTextFieldWithCopyIcon(gridPane, ++gridRow,
                 Res.get("payment.bank.country"),
                 CountryUtil.getNameAndCode(((MoneyGramAccountPayload) paymentAccountPayload).getCountryCode()));
-        if (BankUtil.isStateRequired(payload.getCountryCode()))
+        if (BankUtil.isStateShown(payload.getCountryCode(), payload.getState()))
             addCompactTopLabelTextFieldWithCopyIcon(gridPane, gridRow, 1,
                     Res.get("payment.account.state"),
                     payload.getState());
@@ -86,7 +85,7 @@ public class MoneyGramForm extends PaymentMethodForm {
         addCompactTopLabelTextField(gridPane, ++gridRow, Res.get("payment.country"), country != null ? country.name : "");
         addCompactTopLabelTextField(gridPane, ++gridRow, Res.get("payment.account.fullName"),
                 moneyGramAccountPayload.getHolderName());
-        if (BankUtil.isStateRequired(moneyGramAccountPayload.getCountryCode()))
+        if (BankUtil.isStateShown(moneyGramAccountPayload.getCountryCode(), moneyGramAccountPayload.getState()))
             addCompactTopLabelTextField(gridPane, ++gridRow, Res.get("payment.account.state"),
                     moneyGramAccountPayload.getState()).second.setMouseTransparent(false);
         addCompactTopLabelTextField(gridPane, ++gridRow, Res.get("payment.email"),
@@ -141,8 +140,7 @@ public class MoneyGramForm extends PaymentMethodForm {
     }
 
     private void addCurrenciesGrid(boolean isEditable) {
-        final Tuple2<Label, FlowPane> labelFlowPaneTuple2 = addTopLabelFlowPane(gridPane, ++gridRow, Res.get("payment.supportedCurrencies"),
-                Layout.FLOATING_LABEL_DISTANCE * 3, Layout.FLOATING_LABEL_DISTANCE * 3);
+        final Tuple2<Label, FlowPane> labelFlowPaneTuple2 = addTopLabelFlowPane(gridPane, ++gridRow, Res.get("payment.supportedCurrencies"), 0);
 
         FlowPane flowPane = labelFlowPaneTuple2.second;
 

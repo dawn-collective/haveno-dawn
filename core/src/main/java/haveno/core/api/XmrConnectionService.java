@@ -30,8 +30,10 @@ import monero.common.NetworkUtils;
 import haveno.core.locale.Res;
 import haveno.core.trade.HavenoUtils;
 import haveno.core.user.Preferences;
+import haveno.core.user.Preferences.NetworkSettings;
 import haveno.core.xmr.model.EncryptedConnectionList;
 import haveno.core.xmr.nodes.XmrNodes;
+import haveno.core.xmr.nodes.XmrNodes.MoneroNodesOption;
 import haveno.core.xmr.nodes.XmrNodes.XmrNode;
 import haveno.core.xmr.nodes.XmrNodesSetupPreferences;
 import haveno.core.xmr.setup.DownloadListener;
@@ -47,6 +49,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -59,6 +62,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 
 import org.apache.commons.lang3.exception.ExceptionUtils;
 
@@ -98,6 +102,8 @@ public final class XmrConnectionService {
     private static final long STAGGER_MS = 1500; // stagger connection checks
     private static final String LAST_INFO_KEY = "lastInfo";
     private static final String LAST_ERROR_KEY = "lastError";
+    private static final String LAST_CHECKED_KEY = "lastChecked";
+    private static final String CHECKED_SETTINGS_KEY = "checkedSettings";
     private static int numConsecutiveErrors = 0;
 
     public enum XmrConnectionFallbackType {
@@ -131,7 +137,7 @@ public final class XmrConnectionService {
 
     private boolean isInitialized;
     private boolean pollInProgress;
-    private MoneroDaemonRpc monerod;
+    private volatile MoneroDaemonRpc monerod;
     private Long connectionTimeout;
     private Boolean isConnected = false;
     @Getter
@@ -144,7 +150,9 @@ public final class XmrConnectionService {
     private long lastRefreshPeriodMs;
     private boolean wasMonerodSynced;
     @Getter
-    private boolean isShutDownStarted;
+    private volatile boolean isShutDownStarted;
+    @Getter
+    private volatile boolean reloadingConnections;
     private List<XmrConnectionListener> listeners = new ArrayList<>();
     private XmrKeyImagePoller keyImagePoller;
     private final Map<String, Optional<MoneroTx>> txCache = new HashMap<String, Optional<MoneroTx>>();
@@ -161,9 +169,10 @@ public final class XmrConnectionService {
     private final Map<XmrWalletBase, Long> walletSyncProgressTimestamps = new ConcurrentHashMap<>();
     private long firstSkippedSwitchTimestamp;
     private long lastSkippedSwitchTimestamp;
-    private Set<MoneroRpcConnection> excludedConnections = new HashSet<>();
+    private final Set<MoneroRpcConnection> excludedConnections = ConcurrentHashMap.newKeySet();
     private static final long FALLBACK_INVOCATION_PERIOD_MS = 1000 * 30 * 1; // offer to fallback up to once every 30s
-    private boolean fallbackApplied;
+    @Getter
+    private volatile boolean fallbackApplied;
     private boolean usedSyncingLocalNodeBeforeStartup;
     private boolean localNodeStartedFromPrompt = false;
     private final Set<String> warnedInsecureConnections = new HashSet<>(); // tracks remote https uris already warned about
@@ -196,11 +205,16 @@ public final class XmrConnectionService {
         p2PService.addP2PServiceListener(new P2PServiceListener() {
             @Override
             public void onTorNodeReady() {
+                if (HavenoUtils.isSeedNode()) return; // seed nodes relay without a Monero node
                 ThreadUtils.submitToPool(() -> {
                     try {
                         initialize();
                     } catch (Exception e) {
                         log.warn("Error initializing connection service, error={}\n", e.getMessage(), e);
+                        UserThread.execute(() -> {
+                            connectionServiceErrorMsg.set(e.getMessage());
+                            HavenoUtils.setTopError(Res.get("popup.warning.moneroConnection", e.getMessage())); // polling never starts, so surface fatal error
+                        });
                     }
                 });
             }
@@ -248,7 +262,7 @@ public final class XmrConnectionService {
         if (socks5ProxyProvider.getSocks5Proxy() == null) return null;
         String host = socks5ProxyProvider.getSocks5Proxy().getInetAddress().getHostAddress();
         String hostAndPort = NetworkUtils.formatHostAndPort(host, socks5ProxyProvider.getSocks5Proxy().getPort());
-        if (isolationId == null || !config.xmrStreamIsolation) return hostAndPort;
+        if (isolationId == null || !config.xmrStreamIsolation) return "socks5://" + hostAndPort; // monero defaults to socks4a, which cannot reach ipv6
         String credential = Utilities.encodeToHex(Hash.getSha256Hash(isolationId)).substring(0, 16);
         return "socks5://" + credential + ":" + credential + "@" + hostAndPort;
     }
@@ -288,6 +302,122 @@ public final class XmrConnectionService {
         if (addToEncryptedList && coreContext.isApiUser()) connectionList.addConnection(connection);
     }
 
+    // whether the source has a node that is not an ignored local node
+    public boolean hasUsableNodes(MoneroNodesOption option, String customNodes) {
+        List<XmrNode> selected = switch (option) {
+            case CUSTOM -> XmrNodes.toCustomXmrNodesList(customNodes);
+            case PROVIDED -> xmrNodes.getProvidedXmrNodes();
+            case PUBLIC -> xmrNodes.getAllXmrNodes();
+        };
+        return selected.stream().anyMatch(node -> !(config.ignoreLocalXmrNode && xmrLocalNode.equalsUri(node.getUri())));
+    }
+
+    public void setNodeSettings(MoneroNodesOption option, String customNodes) {
+        setNodeSettings(option, customNodes, null);
+    }
+
+    // serialize node edits with polling; callers must stay off the user thread
+    // connectUri names a node of the new source to connect to instead of searching for the best node
+    public void setNodeSettings(MoneroNodesOption option, String customNodes, String connectUri) {
+        accountService.checkAccountOpen();
+        synchronized (pollLock) {
+            requireEditableNodes();
+            if (!hasUsableNodes(option, customNodes)) throw new IllegalArgumentException("No usable nodes are configured");
+            NetworkSettings previous = preferences.getEffectiveNetworkSettings();
+            List<MoneroRpcConnection> previousConnections = getConnections();
+            MoneroRpcConnection previousConnection = getConnection();
+            if (!preferences.applyNodeSettingsUnlessBlocked(option, customNodes)) throw new IllegalStateException("Public nodes are blocked by filter");
+            reloadingConnections = true;
+            try {
+                stopPolling();
+                excludedConnections.clear();
+                numConsecutiveErrors = 0;
+                lastFallbackInvocation = null;
+                UserThread.execute(() -> connectionServiceFallbackType.set(null));
+                initializeConnections(new NetworkSettings(option, previous.tor(), customNodes), connectUri);
+            } catch (Exception e) {
+                preferences.restoreNodeSettings(previous);
+                synchronized (connections) {
+                    connections.clear();
+                    connections.addAll(previousConnections);
+                }
+                stopPolling();
+                setConnection(previousConnection, previousConnection == null ? null : getCachedDaemonInfo(previousConnection));
+                throw e;
+            } finally {
+                if (!isShutDownStarted && !isPolling()) updatePolling(null);
+                reloadingConnections = false;
+            }
+        }
+    }
+
+    public MoneroRpcConnection addCustomNode(String address) {
+        accountService.checkAccountOpen();
+        synchronized (pollLock) {
+            requireEditableNodes();
+            if (!isCustomConnections()) throw new IllegalStateException("Custom nodes are not in use");
+            MoneroRpcConnection connection = new MoneroRpcConnection(XmrNode.fromFullAddress(address.toLowerCase(Locale.ROOT)).getUri()).setPriority(0);
+            if (config.ignoreLocalXmrNode && xmrLocalNode.equalsUri(connection.getUri())) throw new IllegalArgumentException("Local node is ignored by a startup option");
+            String customNodes = XmrNodes.appendAddress(preferences.getEffectiveNetworkSettings().customNodes(), address);
+            if (isProxyApplied(connection)) connection.setProxyUri(getProxyUri());
+            addConnection(connection);
+            preferences.applyNodeSettings(MoneroNodesOption.CUSTOM, customNodes);
+            return connection;
+        }
+    }
+
+    // saves the custom list while another source is in use; the running custom list is edited with addCustomNode and removeCustomNode
+    public void setCustomNodes(String customNodes) {
+        accountService.checkAccountOpen();
+        synchronized (pollLock) {
+            requireEditableNodes();
+            if (isCustomConnections()) throw new IllegalStateException("Node configuration has changed");
+            preferences.setCustomNodes(customNodes);
+        }
+    }
+
+    public void removeCustomNode(String uri) {
+        accountService.checkAccountOpen();
+        synchronized (pollLock) {
+            requireEditableNodes();
+            if (!isCustomConnections()) throw new IllegalStateException("Custom nodes are not in use");
+            MoneroRpcConnection removed = getConnection(uri);
+            if (removed == null) return;
+            List<MoneroRpcConnection> remaining = getConnections();
+            remaining.remove(removed);
+            if (remaining.isEmpty()) throw new IllegalStateException("Cannot remove the only node");
+            String customNodes = XmrNodes.removeUri(preferences.getEffectiveNetworkSettings().customNodes(), uri);
+            boolean current = removed == getConnection();
+            reloadingConnections = current;
+            try {
+                MoneroRpcConnection best = current ? getBestConnection(List.of(removed)) : null;
+                if (isShutDownStarted) return;
+                synchronized (lock) {
+                    current = removed == getConnection();
+                    reloadingConnections = current;
+                    if (current && (best == null || getConnection(best.getUri()) != best)) best = remaining.get(0);
+                    preferences.applyNodeSettings(MoneroNodesOption.CUSTOM, customNodes);
+                    removeConnection(uri); // automatic selection must no longer see the removed node
+                }
+                if (current) {
+                    MoneroRpcConnection replacement = best;
+                    setConnection(replacement, getCachedDaemonInfo(replacement), null, null,
+                            () -> getConnection() == removed && getConnection(replacement.getUri()) == replacement);
+                }
+            } finally {
+                reloadingConnections = false;
+            }
+        }
+    }
+
+    private void requireEditableNodes() {
+        if (isShutDownStarted || !isInitialized) throw new IllegalStateException("Connection service is not running");
+        if (coreContext.isApiUser() || !config.xmrNodes.isEmpty() || !config.xmrNode.isEmpty() &&
+                (!NetworkUtils.isLocalHost(config.xmrNode) || !config.ignoreLocalXmrNode)) {
+            throw new IllegalStateException("Node settings are set by a startup option");
+        }
+    }
+
     public void removeConnection(String uri) {
         accountService.checkAccountOpen();
         connectionList.removeConnection(uri);
@@ -305,6 +435,8 @@ public final class XmrConnectionService {
 
     public MoneroRpcConnection getConnection() {
         accountService.checkAccountOpen();
+        MoneroDaemonRpc currentDaemon = monerod;
+        if (reloadingConnections && currentDaemon != null) return currentDaemon.getRpcConnection(); // keep serving the active node until the replacement is selected
         Optional<String> currentConnectionUri = connectionList.getCurrentConnectionUri();
         return currentConnectionUri.isPresent() ? getConnection(currentConnectionUri.get()) : null;
     }
@@ -328,7 +460,7 @@ public final class XmrConnectionService {
     public List<MoneroRpcConnection> getConnections() {
         accountService.checkAccountOpen();
         synchronized (connections) {
-            return connections;
+            return new ArrayList<>(connections);
         }
     }
 
@@ -345,38 +477,69 @@ public final class XmrConnectionService {
     }
 
     private void setConnection(MoneroRpcConnection connection, MoneroDaemonInfo info) {
+        setConnection(connection, info, null, null, null);
+    }
+
+    // automatic switches must not use a pool while a live node edit is pending
+    private boolean setConnectionIfCurrent(MoneroRpcConnection connection, MoneroDaemonInfo info, MoneroRpcConnection expectedCurrent) {
+        return setConnection(connection, info, null, null, () -> !reloadingConnections && getConnection() == expectedCurrent && getConnection(connection.getUri()) == connection);
+    }
+
+    private boolean setConnection(MoneroRpcConnection connection, MoneroDaemonInfo info, MoneroRpcConnection expectedConnection, NetworkSettings expectedSettings, BooleanSupplier isCurrent) {
         log.info("XmrConnectionService.setConnection() called with connection: " + connection);
 
-        if (isShutDownStarted || !accountService.isAccountOpen()) return;
+        if (isShutDownStarted || !accountService.isAccountOpen()) return false;
         if (connection == null) {
             log.warn("Setting monerod connection to null", new Throwable("Stack trace"));
         }
+        applySslPolicy(connection, true);
 
         // update internals if applicable
-        boolean isInitializing = monerod == null && connection != null;
-        if (isInitializing || !HavenoUtils.connectionConfigsEqual(connection, getConnection()) || !isPolling() || lastRefreshPeriodMs != getRefreshPeriodMs()) {
-            synchronized (lock) {
-                if (connection == null) {
-                    monerod = null;
-                    isConnected = false;
-                    connectionList.setCurrentConnectionUri(null);
-                } else {
-                    applySslPolicy(connection, true);
-                    monerod = new MoneroDaemonRpc(connection);
-                    isConnected = connection.isConnected();
-                    synchronized (connections) {
-                        removeConnection(connection.getUri());
-                        addConnection(connection);
-                    }
-                    connectionList.setCurrentConnectionUri(connection.getUri());
+        boolean changed;
+        synchronized (lock) {
+            // serialize the configuration check and commit with filter updates
+            synchronized (preferences) {
+                if (isShutDownStarted || isCurrent != null && !isCurrent.getAsBoolean()) return false;
+                if (expectedSettings != null && !expectedSettings.equals(preferences.getEffectiveNetworkSettings())) {
+                    throw new IllegalStateException("Node configuration has changed");
                 }
+                boolean isInitializing = monerod == null && connection != null;
+                changed = expectedConnection != null || isInitializing || !HavenoUtils.connectionConfigsEqual(connection, getConnection()) || !isPolling() || lastRefreshPeriodMs != getRefreshPeriodMs();
+                if (changed) {
+                    if (expectedConnection != null && (isFixedConnection() ||
+                            getConnection(connection.getUri()) != expectedConnection ||
+                            !preferences.getEffectiveNetworkSettings().equals(connection.getAttribute(CHECKED_SETTINGS_KEY)) ||
+                            preferences.getMoneroNodesOption() == MoneroNodesOption.PROVIDED && xmrNodes.getProvidedXmrNodes().stream().noneMatch(node ->
+                                    node.hasClearNetAddress() && connection.getUri().equals(node.getClearNetUri()) ||
+                                    node.hasOnionAddress() && connection.getUri().equals(node.getUri())))) {
+                        throw new IllegalStateException("Node configuration has changed");
+                    }
+                    if (connection == null) {
+                        monerod = null;
+                        isConnected = false;
+                        connectionList.setCurrentConnectionUri(null);
+                    } else {
+                        monerod = new MoneroDaemonRpc(connection);
+                        isConnected = connection.isConnected();
+                        synchronized (connections) {
+                            removeConnection(connection.getUri());
+                            addConnection(connection);
+                        }
+                        connectionList.setCurrentConnectionUri(connection.getUri());
+                    }
+                }
+            }
 
-                // set connection property on user thread
+            // set connection property on user thread
+            if (changed) {
                 UserThread.execute(() -> {
                     connectionProperty.set(connection);
                     numUpdates.set(numUpdates.get() + 1);
                 });
             }
+        }
+
+        if (changed) {
 
             // update key image poller
             keyImagePoller.setMonerod(getMonerod());
@@ -387,8 +550,8 @@ public final class XmrConnectionService {
             if (wasMonerodSynced) {
                 updatePolling(info); // restart polling off thread after connection established
             } else {
-                tryPollMonerod(info); // poll immediately before connection established
-                if (connection != getConnection()) return; // polling can change connection
+                tryPollMonerod(info, null, null); // poll immediately before connection established
+                if (connection != getConnection()) return true; // polling can change connection
                 UserThread.runAfter(() -> updatePolling(null), getInternalRefreshPeriodMs() / 1000);
             }
         }
@@ -403,6 +566,7 @@ public final class XmrConnectionService {
                 }
             }
         }
+        return true;
     }
 
     public MoneroRpcConnection checkConnection() {
@@ -410,6 +574,43 @@ public final class XmrConnectionService {
         MoneroRpcConnection connection = getConnection();
         checkConnection(connection);
         return connection;
+    }
+
+    public MoneroRpcConnection probeConnection(MoneroRpcConnection connection) {
+        accountService.checkAccountOpen();
+        MoneroRpcConnection candidate = new MoneroRpcConnection(connection);
+        candidate.setAttribute(CHECKED_SETTINGS_KEY, preferences.getEffectiveNetworkSettings());
+        applySslPolicy(candidate, false);
+        boolean useProxy = isProxyApplied(candidate);
+        String proxyUri = useProxy ? getProxyUri() : null;
+        if (useProxy && proxyUri == null) throw new IllegalStateException("Tor is not ready");
+        candidate.setProxyUri(proxyUri);
+        checkConnection(candidate);
+        return candidate;
+    }
+
+    // isCurrent is checked under the lock so a stale request cannot replace a newer selection
+    public void connectToNode(MoneroRpcConnection original, MoneroRpcConnection checked, BooleanSupplier isCurrent) {
+        accountService.checkAccountOpen();
+        if (isShutDownStarted || isFixedConnection()) throw new IllegalStateException("Connection cannot be changed");
+        setConnection(checked, requireUsable(checked), original, null, isCurrent);
+    }
+
+    private static MoneroDaemonInfo requireUsable(MoneroRpcConnection checked) {
+        MoneroDaemonInfo info = getCachedDaemonInfo(checked);
+        if (!Boolean.TRUE.equals(checked.isConnected()) || info == null || !isSyncedWithinTolerance(info)) {
+            throw new IllegalStateException("Node is unavailable or is not synchronized");
+        }
+        return info;
+    }
+
+    public void connectToNodeIfDisconnected(MoneroRpcConnection original, MoneroRpcConnection checked) {
+        synchronized (pollLock) {
+            MoneroRpcConnection current = getConnection();
+            if (current == null || !Boolean.TRUE.equals(isConnected())) {
+                connectToNode(original, checked, () -> getConnection() == current && (current == null || !Boolean.TRUE.equals(isConnected())));
+            }
+        }
     }
 
     public MoneroRpcConnection getBestConnection() {
@@ -520,8 +721,9 @@ public final class XmrConnectionService {
     }
 
     private void addLocalNodeIfIgnored(Collection<MoneroRpcConnection> ignoredConnections) {
+        if (!xmrLocalNode.shouldBeIgnored()) return; // may update preferences, so decide before locking connections
         synchronized (connections) {
-            if (xmrLocalNode.shouldBeIgnored() && hasConnection(xmrLocalNode.getUri())) ignoredConnections.add(getConnection(xmrLocalNode.getUri()));
+            if (hasConnection(xmrLocalNode.getUri())) ignoredConnections.add(getConnection(xmrLocalNode.getUri()));
         }
     }
 
@@ -530,17 +732,16 @@ public final class XmrConnectionService {
     }
 
     private MoneroRpcConnection switchToBestConnection() {
-        return switchToBestConnection(null, true);
+        return switchToBestConnection(null, true, getConnection());
     }
 
-    private MoneroRpcConnection switchToBestConnection(Collection<MoneroRpcConnection> ignoredConnections, boolean logWarning) {
+    private MoneroRpcConnection switchToBestConnection(Collection<MoneroRpcConnection> ignoredConnections, boolean logWarning, MoneroRpcConnection expectedCurrent) {
         if (!canSwitchToBestConnection()) {
             if (logWarning) log.warn("Cannot switch to best Monero connection because connection is fixed, auto switch is disabled, or fallback is required");
             return null;
         }
         MoneroRpcConnection bestConnection = getBestConnection(ignoredConnections);
-        if (bestConnection != null) setConnection(bestConnection, getCachedDaemonInfo(bestConnection));
-        return bestConnection;
+        return bestConnection != null && setConnectionIfCurrent(bestConnection, getCachedDaemonInfo(bestConnection), expectedCurrent) ? bestConnection : null;
     }
 
     public void reportWalletSyncProgress(XmrWalletBase wallet) {
@@ -562,9 +763,13 @@ public final class XmrConnectionService {
     }
 
     public synchronized boolean requestConnectionSwitch(MoneroRpcConnection sourceConnection, XmrWalletBase requester) {
-        log.warn("Requesting connection switch to next best monerod, source monerod={}, proxyUri={}", sourceConnection == null ? null : sourceConnection.getUri(), sourceConnection == null ? null : sourceConnection.getProxyUri());
+        return requestConnectionSwitch(sourceConnection, requester, false);
+    }
+
+    public synchronized boolean requestConnectionSwitch(MoneroRpcConnection sourceConnection, XmrWalletBase requester, boolean skipCooldown) {
+        log.warn("Requesting connection switch to next best monerod, source monerod={}, proxyUri={}, skipCooldown={}", sourceConnection == null ? null : sourceConnection.getUri(), sourceConnection == null ? null : sourceConnection.getProxyUri(), skipCooldown);
         if (Config.baseCurrencyNetwork() == BaseCurrencyNetwork.XMR_LOCAL) {
-            log.warn("Requesting connection switch on testnet", new RuntimeException("Stack trace"));
+            log.warn("Requesting connection switch on local network", new RuntimeException("Stack trace"));
         }
 
         // skip if shut down started
@@ -601,7 +806,7 @@ public final class XmrConnectionService {
         if (HavenoUtils.isWalletInitialized()) {
 
             // skip if last switch was too recent
-            if (System.currentTimeMillis() - lastSwitchTimestamp < SKIP_SWITCH_WITHIN_MS) {
+            if (!skipCooldown && System.currentTimeMillis() - lastSwitchTimestamp < SKIP_SWITCH_WITHIN_MS) {
                 log.warn("Skipping switch to next best Monero connection because last switch was less than {} seconds ago", SKIP_SWITCH_WITHIN_MS / 1000);
                 return false;
             }
@@ -634,10 +839,10 @@ public final class XmrConnectionService {
             return false;
         }
 
-        // switch to best connection
+        // switch to best connection, or report a concurrent switch so the requester adopts the current connection
+        if (!setConnectionIfCurrent(bestConnection, getCachedDaemonInfo(bestConnection), currentConnection)) return currentConnection != getConnection();
         lastSwitchTimestamp = System.currentTimeMillis();
         firstSkippedSwitchTimestamp = 0;
-        setConnection(bestConnection, getCachedDaemonInfo(bestConnection));
         return true;
     }
 
@@ -656,7 +861,11 @@ public final class XmrConnectionService {
     }
 
     public boolean isTrustedDaemon() {
-        return isConnectionLocalHost(); // TODO: allow user to set daemon as trusted?
+        return isTrustedDaemon(getConnection());
+    }
+
+    public boolean isTrustedDaemon(MoneroRpcConnection connection) {
+        return isConnectionLocalHost(connection); // TODO: allow user to set daemon as trusted?
     }
 
     public boolean isProxyApplied() {
@@ -763,20 +972,31 @@ public final class XmrConnectionService {
     }
 
     public void fallbackToBestConnection() {
+        synchronized (pollLock) {
+            reloadingConnections = true;
+            try {
+                doFallbackToBestConnection();
+            } finally {
+                reloadingConnections = false;
+            }
+        }
+    }
+
+    private void doFallbackToBestConnection() {
         stopPolling();
         if (isShutDownStarted) return;
         fallbackApplied = true;
         if (isProvidedConnections() || xmrNodes.getProvidedXmrNodes().isEmpty()) {
             log.warn("Falling back to public nodes");
-            preferences.setMoneroNodesOptionOrdinal(XmrNodes.MoneroNodesOption.PUBLIC.ordinal());
+            preferences.setEffectiveMoneroNodesOption(XmrNodes.MoneroNodesOption.PUBLIC);
             initializeConnections();
         } else {
             log.warn("Falling back to provided nodes");
-            preferences.setMoneroNodesOptionOrdinal(XmrNodes.MoneroNodesOption.PROVIDED.ordinal());
+            preferences.setEffectiveMoneroNodesOption(XmrNodes.MoneroNodesOption.PROVIDED);
             initializeConnections();
             if (getConnection() == null) {
                 log.warn("No provided nodes available, falling back to public nodes");
-                fallbackToBestConnection();
+                doFallbackToBestConnection();
             }
         }
     }
@@ -850,46 +1070,55 @@ public final class XmrConnectionService {
         return connection.isOnion() || (HavenoUtils.preferences.getUseTorForXmr().isUseTorForXmr() && !NetworkUtils.isPrivateIp(connection.getUri()));
     }
 
+    // result of checking a node, kept apart from its connection so it can be applied under a lock
+    private record ConnectionCheck(Boolean online, Boolean authenticated, MoneroDaemonInfo info, Exception error, long timestamp, Long responseTime) {}
+
     protected static void checkConnection(MoneroRpcConnection connection) {
+        applyCheck(requestCheck(connection), connection);
+    }
+
+    private static ConnectionCheck requestCheck(MoneroRpcConnection connection) {
         long startTime = System.currentTimeMillis();
         try {
             connection.setTimeout(getTimeoutMs(connection));
             MoneroDaemonRpc monerod = new MoneroDaemonRpc(connection);
             MoneroDaemonInfo info = monerod.getInfo();
-            connection.setOnline(getNumOutgoingConnections(info) != 0);
-            connection.setAuthenticated(true);
-            connection.setAttribute(LAST_INFO_KEY, info);
-            connection.setAttribute(LAST_ERROR_KEY, null);
-        } catch (Exception e) {
-            connection.setOnline(false);
-            if (e instanceof MoneroRpcError) {
-                if (((MoneroRpcError) e).getCode() == 401) {
-                    connection.setOnline(true);
-                    connection.setAuthenticated(false);
-                }
-            } else {
-                connection.setOnline(false);
-                connection.setAuthenticated(null);
+            if (Boolean.TRUE.equals(info.isRegtest()) != (Config.baseCurrencyNetwork() == BaseCurrencyNetwork.XMR_LOCAL)) {
+                throw new IllegalStateException("Monero node regtest mode does not match the configured network");
             }
-            connection.setAttribute(LAST_INFO_KEY, null);
-            connection.setAttribute(LAST_ERROR_KEY, e);
+            boolean online = getNumOutgoingConnections(info) != 0;
+            long timestamp = System.currentTimeMillis();
+            return new ConnectionCheck(online, true, info, null, timestamp, timestamp - startTime);
+        } catch (Exception e) {
+            boolean unauthorized = e instanceof MoneroRpcError && ((MoneroRpcError) e).getCode() == 401;
+            return new ConnectionCheck(unauthorized, unauthorized ? Boolean.FALSE : null, null, e, System.currentTimeMillis(), null);
         }
-        if (Boolean.TRUE.equals(connection.isOnline())) {
-            connection.setResponseTime(System.currentTimeMillis() - startTime);
-        }
+    }
+
+    private static void applyCheck(ConnectionCheck check, MoneroRpcConnection connection) {
+        connection.setOnline(check.online());
+        connection.setAuthenticated(check.authenticated());
+        connection.setAttribute(LAST_INFO_KEY, check.info());
+        connection.setAttribute(LAST_ERROR_KEY, check.error());
+        connection.setAttribute(LAST_CHECKED_KEY, check.timestamp());
+        connection.setResponseTime(check.responseTime());
+    }
+
+    public static Long getLastCheckedTimestamp(MoneroRpcConnection connection) {
+        return (Long) connection.getAttribute(LAST_CHECKED_KEY);
     }
 
     protected static long getTimeoutMs(MoneroRpcConnection connection) {
         if (NetworkUtils.isLocalHost(connection.getUri())) {
             return XmrLocalNode.REFRESH_PERIOD_LOCAL_MS;
-        } else if (isProxyApplied(connection)) {
+        } else if (connection.getProxyUri() != null || isProxyApplied(connection)) {
             return REFRESH_PERIOD_ONION_MS;
         } else {
             return REFRESH_PERIOD_HTTP_MS;
         }
     }
 
-    protected static MoneroDaemonInfo getCachedDaemonInfo(MoneroRpcConnection connection) {
+    public static MoneroDaemonInfo getCachedDaemonInfo(MoneroRpcConnection connection) {
         return (MoneroDaemonInfo) connection.getAttribute(LAST_INFO_KEY);
     }
 
@@ -960,7 +1189,7 @@ public final class XmrConnectionService {
             keyImagePoller.poll(); // TODO: keep or remove first poll?s
         }).start();
 
-        // listen for account to be opened or password changed
+        // listen for account to be opened
         if (!isInitialized) {
             accountService.addListener(new AccountServiceListener() {
 
@@ -974,12 +1203,6 @@ public final class XmrConnectionService {
                         throw new RuntimeException(e);
                     }
                 }
-
-                @Override
-                public void onPasswordChanged(String oldPassword, String newPassword) {
-                    log.info(getClass() + ".onPasswordChanged({}, {}) called", oldPassword == null ? null : "***", newPassword == null ? null : "***");
-                    connectionList.changePassword(oldPassword, newPassword);
-                }
             });
         }
 
@@ -988,6 +1211,17 @@ public final class XmrConnectionService {
     }
 
     private void initializeConnections() {
+        initializeConnections(null, null);
+    }
+
+    private void initializeConnections(NetworkSettings expectedSettings, String connectUri) {
+        synchronized (pollLock) {
+            if (!isShutDownStarted) doInitializeConnections(expectedSettings, connectUri);
+        }
+    }
+
+    private void doInitializeConnections(NetworkSettings expectedSettings, String connectUri) {
+        preferences.captureEffectiveNetworkSettings();
         MoneroRpcConnection initialConnection = null;
         MoneroDaemonInfo initialInfo = null;
         synchronized (lock) {
@@ -1014,31 +1248,33 @@ public final class XmrConnectionService {
 
                     @Override
                     public void onConnectionChanged(MoneroRpcConnection connection) {
-                        log.info("Local monerod connection changed: " + connection);
+                        synchronized (pollLock) {
+                            log.info("Local monerod connection changed: " + connection);
 
-                        // skip if ignored
-                        if (isShutDownStarted || !isAutoSwitch() || !accountService.isAccountOpen() ||
-                            !hasConnection(connection.getUri()) || xmrLocalNode.shouldBeIgnored()) return;
+                            // skip if ignored
+                            if (isShutDownStarted || !isAutoSwitch() || !accountService.isAccountOpen() ||
+                                !hasConnection(connection.getUri()) || xmrLocalNode.shouldBeIgnored()) return;
 
-                        // check connection
-                        boolean isConnectedAndSynced = false;
-                        if (xmrLocalNode.isConnected()) {
-                            MoneroRpcConnection conn = getConnection(connection.getUri());
-                            checkConnection(conn);
-                            isConnectedAndSynced = Boolean.TRUE.equals(conn.isConnected()) && isSyncedWithinTolerance(getCachedDaemonInfo(conn));
-                        }
-
-                        // update connection
-                        boolean isCurrentConnection = getConnection() != null && getConnection().getUri().equals(connection.getUri());
-                        if (isConnectedAndSynced) {
-                            setConnection(connection.getUri());
-
-                            // reset error connecting to local node
-                            if (connectionServiceFallbackType.get() == XmrConnectionFallbackType.LOCAL && isConnectionLocalHost()) {
-                                connectionServiceFallbackType.set(null);
+                            // check connection
+                            boolean isConnectedAndSynced = false;
+                            if (xmrLocalNode.isConnected()) {
+                                MoneroRpcConnection conn = getConnection(connection.getUri());
+                                checkConnection(conn);
+                                isConnectedAndSynced = Boolean.TRUE.equals(conn.isConnected()) && isSyncedWithinTolerance(getCachedDaemonInfo(conn));
                             }
-                        } else if (isCurrentConnection && !promptToStartLocalNode() && !localNodeStartedFromPrompt) {
-                            switchToBestConnection(); // TODO: what if this is called before initialized?
+
+                            // update connection
+                            boolean isCurrentConnection = getConnection() != null && getConnection().getUri().equals(connection.getUri());
+                            if (isConnectedAndSynced) {
+                                setConnection(connection.getUri());
+
+                                // reset error connecting to local node
+                                if (connectionServiceFallbackType.get() == XmrConnectionFallbackType.LOCAL && isConnectionLocalHost()) {
+                                    connectionServiceFallbackType.set(null);
+                                }
+                            } else if (isCurrentConnection && !promptToStartLocalNode() && !localNodeStartedFromPrompt) {
+                                switchToBestConnection(); // TODO: what if this is called before initialized?
+                            }
                         }
                     }
                 });
@@ -1068,7 +1304,7 @@ public final class XmrConnectionService {
                             }
                         }
                         if (node.hasOnionAddress()) {
-                            MoneroRpcConnection connection = new MoneroRpcConnection(node.getOnionAddressWithPort()).setPriority(node.getPriority());
+                            MoneroRpcConnection connection = new MoneroRpcConnection(node.getUri()).setPriority(node.getPriority());
                             if (!connectionList.hasConnection(connection.getUri())) addConnection(connection);
                         }
                     }
@@ -1083,7 +1319,7 @@ public final class XmrConnectionService {
                             }
                         }
                         if (node.hasOnionAddress()) {
-                            MoneroRpcConnection connection = new MoneroRpcConnection(node.getOnionAddressWithPort()).setPriority(node.getPriority());
+                            MoneroRpcConnection connection = new MoneroRpcConnection(node.getUri()).setPriority(node.getPriority());
                             addConnection(connection);
                         }
                     }
@@ -1103,13 +1339,6 @@ public final class XmrConnectionService {
                         if (isProxyApplied(connection)) connection.setProxyUri(getProxyUri());
                     }
                 }
-
-                // update connection
-                if (canSwitchToBestConnection()) {
-                    MoneroRpcConnection bestConnection = getBestConnection();
-                    if (bestConnection != null) initialConnection = bestConnection;
-                    if (initialConnection != null) initialInfo = getCachedDaemonInfo(initialConnection);
-                }
             } else if (!isInitialized) {
 
                 // set connection from startup argument if given
@@ -1122,9 +1351,27 @@ public final class XmrConnectionService {
             isInitialized = true;
         }
 
+        // check nodes outside the state lock so shutdown does not wait for network requests
+        if (connectUri != null) {
+            MoneroRpcConnection connection = getConnection(connectUri);
+            if (connection == null) throw new IllegalStateException("Node configuration has changed");
+            MoneroRpcConnection checked = probeConnection(connection);
+            requireUsable(checked);
+            initialConnection = checked;
+        } else if (canSwitchToBestConnection()) {
+            MoneroRpcConnection bestConnection = getBestConnection();
+            if (bestConnection != null) initialConnection = bestConnection;
+        }
+        if (isShutDownStarted) return;
+        if (expectedSettings != null && initialConnection == null && !getConnections().isEmpty()) {
+            initialConnection = getConnections().get(0); // keep wallets on the configured set while polling recovers
+        }
+        if (initialConnection != null) initialInfo = getCachedDaemonInfo(initialConnection);
+
         // notify initial connection
+        if (reloadingConnections) stopPolling(); // a delayed startup callback may have restarted the old poller
         lastRefreshPeriodMs = getRefreshPeriodMs();
-        setConnection(initialConnection, initialInfo);
+        setConnection(initialConnection, initialInfo, null, expectedSettings, null);
 
         // start background polling local node manager
         xmrLocalNode.startPolling();
@@ -1157,14 +1404,11 @@ public final class XmrConnectionService {
     private void startPolling(MoneroDaemonInfo applyInfo) {
         synchronized (lock) {
             stopPolling();
+            if (isShutDownStarted) return;
             numConsecutiveErrors = 0;
             AtomicBoolean firstPoll = new AtomicBoolean(true);
-            monerodPoller = new TaskLooper(() -> {
-                if (!pollInProgress) {
-                    tryPollMonerod(firstPoll.get() ? applyInfo : null);
-                }
-                firstPoll.set(false);
-            });
+            MoneroDaemonRpc polledDaemon = monerod;
+            monerodPoller = new TaskLooper(() -> pollMonerod(polledDaemon, firstPoll.getAndSet(false) ? applyInfo : null));
             monerodPoller.start(getInternalRefreshPeriodMs());
         }
     }
@@ -1184,9 +1428,29 @@ public final class XmrConnectionService {
         }
     }
 
-    private void tryPollMonerod(MoneroDaemonInfo applyInfo) {
+    // polls for the poll loop, checking the node before taking the poll lock so node edits do not wait for the request
+    private void pollMonerod(MoneroDaemonRpc polledDaemon, MoneroDaemonInfo applyInfo) {
+        MoneroRpcConnection connection = null;
+        ConnectionCheck probe = null;
+        if (applyInfo == null) {
+            try {
+                if (isShutDownStarted || polledDaemon != monerod || !isPolling()) return;
+                if (HavenoUtils.xmrWalletService != null && HavenoUtils.xmrWalletService.isSyncingWithProgress()) return; // as the poll skips fetching
+                connection = getConnection();
+                if (connection != null) probe = requestCheck(connection); // the result is applied under the lock, so a discarded poll leaves the node alone
+            } catch (Exception e) {
+                // the poll handles the error
+            }
+        }
+        synchronized (pollLock) {
+            if (polledDaemon != monerod || !isPolling()) return; // discard a stopped poll waiting behind a connection change
+            if (!pollInProgress) tryPollMonerod(applyInfo, connection, probe);
+        }
+    }
+
+    private void tryPollMonerod(MoneroDaemonInfo applyInfo, MoneroRpcConnection probed, ConnectionCheck probe) {
         try {
-            doPollMonerod(applyInfo);
+            doPollMonerod(applyInfo, probed, probe);
         } catch (Exception e) {
             // error is already handled
         }
@@ -1196,10 +1460,14 @@ public final class XmrConnectionService {
      * Polls monerod for the latest info and updates the connection if necessary.
      * 
      * @param applyInfo applies the given info instead of fetching from monerod
+     * @param probed connection checked for this poll before taking the lock
+     * @param probe result of that check, applied instead of checking the connection again
      */
-    private void doPollMonerod(MoneroDaemonInfo applyInfo) {
+    private void doPollMonerod(MoneroDaemonInfo applyInfo, MoneroRpcConnection probed, ConnectionCheck probe) {
         synchronized (pollLock) {
             if (isShutDownStarted) return;
+            MoneroRpcConnection connection = getConnection();
+            if (applyInfo != null && (connection == null || applyInfo != getCachedDaemonInfo(connection))) applyInfo = null; // info is stale or from a replaced node
 
             // skip fetching info while main wallet syncs so it has uninterfered access to monerod
             if (applyInfo == null && HavenoUtils.xmrWalletService != null && HavenoUtils.xmrWalletService.isSyncingWithProgress()) return;
@@ -1208,7 +1476,6 @@ public final class XmrConnectionService {
             try {
 
                 // check monero connection with error tolerance
-                MoneroRpcConnection connection = getConnection();
                 try {
 
                     // throw if no monerod
@@ -1216,7 +1483,9 @@ public final class XmrConnectionService {
 
                     // check the monero connection or use applied info
                     if (applyInfo == null) {
-                        checkConnection(connection);
+                        if (probe != null && probed == connection) applyCheck(probe, connection);
+                        else checkConnection(connection);
+                        if (isShutDownStarted || connection != getConnection()) return; // a normal switch may finish while this probe is waiting
                         MoneroDaemonInfo info = getCachedDaemonInfo(connection);
                         if (info == null) {
                             Exception cause = getCachedDaemonError(connection);
@@ -1246,7 +1515,7 @@ public final class XmrConnectionService {
 
                         // attempt to switch if never synced unless polling stopped
                         if (!wasMonerodSynced && canSwitchToBestConnection() && isPolling()) {
-                            switchToBestConnection();
+                            switchToBestConnection(null, true, connection);
                         }
                         return;
                     } else {
@@ -1285,7 +1554,8 @@ public final class XmrConnectionService {
 
                     // try switching to next best connection unless polling stopped
                     if (canSwitchToBestConnection() && isPolling()) {
-                        MoneroRpcConnection newConnection = switchToBestConnection(Arrays.asList(connection), lastWarningOutsidePeriod);
+                        MoneroRpcConnection newConnection = switchToBestConnection(Arrays.asList(connection), lastWarningOutsidePeriod, connection);
+                        if (connection != getConnection()) return;
                         if (newConnection == null) throw e;
                         return;
                     } else {
@@ -1351,7 +1621,7 @@ public final class XmrConnectionService {
         }
     }
 
-    private boolean isFixedConnection() {
+    public boolean isFixedConnection() {
         return !"".equals(config.xmrNode) && !(NetworkUtils.isLocalHost(config.xmrNode) && xmrLocalNode.shouldBeIgnored()) && !fallbackApplied;
     }
 

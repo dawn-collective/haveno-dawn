@@ -1,8 +1,8 @@
-# Build and run Dawnswap
+# Build Haveno-dawn
 
-These are the steps to build and run Dawnswap.
+Follow [the Dawn instructions](dawn-sync.md) for this branch. Start from the checked-out integration tree. The upstream dependency and local test steps are retained below.
 
-## Install dependencies
+## Install dependencies manually
 
 On Ubuntu: `sudo apt install make wget git`
 
@@ -20,48 +20,55 @@ On all platforms, install Java JDK 21:
 
 ```
 curl -s "https://get.sdkman.io" | bash
-sdk install java 21.0.9.fx-librca
+sdk install java 21.0.13.1+5-librca
 ```
 
 Restart the terminal for the changes to take effect.
 
-## Install dependencies using Nix
+## Build from this worktree
 
-Alternatively, dependencies can be installed automatically using [NixOS](https://nixos.org) or [Nix](https://nixos.org/download) on any platform:
-
-```
-git clone https://github.com/haveno-dex/haveno.git
-cd haveno
-nix-shell
-```
-
-*Using Nix, there is no need to install Java dependencies, because they are managed by the shell.nix file. Build and run haveno in nix-shell terminal.*
-
-## Build Dawnswap
-
-If it's the first time you are building Haveno, run the following commands to download the repository, the needed dependencies, and build the latest release:
-
-```
-git clone https://github.com/dawn-collective/haveno-dawn.git
-cd haveno
-git checkout v1.2.2
+```bash
+python3 scripts/check_dawn.py
 make
 ```
 
-*If you only want to quickly build the binaries, use `make skip-tests` instead of `make`. It will skip the tests and increase the build speed drastically.*
+The packaged application uses mainnet. Use an isolated local test network during validation.
 
-If you are updating from a previous version, run from the root of the repository:
+### Run a local test network
 
-```
-git checkout v1.2.3
-git pull
-make clean && make
-```
+If you are a developer who wants to test Haveno in a more controlled way, follow the next steps to build a local test environment.
 
-## Run Dawnswap
+#### Run a local XMR regtest network
 
-> [!note]
-> When you run haveno-dawn, your application folder will be installed to:
-> * Linux: `~/.local/share/Haveno-dawn/`
-> * macOS: `~/Library/Application\ Support/Haveno-dawn/`
-> * Windows: `~\AppData\Roaming\Haveno-dawn\`
+1. In a new terminal window run `make monerod1-local`.
+2. In a new terminal window run `make monerod2-local`.
+
+The local network is a standard Monero regtest network. The latest protocol is active from height 1, and wallets use mainnet address encoding. Each node keeps its chain under `.localnet/xmr_local/node*/fake` across restarts.
+
+#### Deploy
+
+If you are a *screen* user, simply run `make deploy-screen`. This command will open all needed Haveno instances (seednode, user1, user2, arbitrator) using *screen*.
+
+If you are a *tmux* user, simply run `make deploy-tmux`. This command will open all needed Haveno instances (seednode, user1, user2, arbitrator) using *tmux* and attach them to splitted view.
+
+If you don't use *screen* or *tmux*, open 4 terminal windows and run in each one of them:
+
+  1. `make seednode-local`
+  2. `make user1-desktop-local` or if you want to run user1 as a daemon: `make user1-daemon-local`
+  3. `make user2-desktop-local` or if you want to run user2 as a daemon: `make user2-daemon-local`
+  4. `make arbitrator-desktop-local` or if you want to run arbitrator as a daemon: `make arbitrator-daemon-local`
+  5. Optionally run a [local price node](https://github.com/haveno-dex/haveno-pricenode/blob/main/README.md)
+
+If this is the first time launching the arbitrator desktop application, register the arbitrator after the interface opens. Go to the *Account* tab and press `cmd+r`. Confirm the registration of the arbitrator.
+
+#### Fund your wallets
+
+When running user1 and user2, you'll see a Monero address prompted in the terminal. Send test XMR to the addresses of both user1 and user2 to be able to initiate a trade.
+
+You can fund the two wallets by mining some test XMR coins to those addresses. To do so, open a new terminal window and run: `make miner-local ADDRESS=<address>`.
+
+This mines local regtest blocks at random intervals averaging one second, like mined blocks, until stopped with `ctrl+c`. Replace `<address>` with the address of user1 first, and then user2's. Coinbase rewards become spendable after 60 blocks.
+
+#### Start testing
+
+You are all set. Now that everything is running and your wallets are funded, you can create test trades between user1 and user2. Remember to mine a few blocks after opening and accepting the test trade so the transaction will be confirmed.

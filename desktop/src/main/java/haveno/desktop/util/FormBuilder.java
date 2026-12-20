@@ -20,7 +20,6 @@ package haveno.desktop.util;
 import com.jfoenix.controls.JFXComboBox;
 //import com.jfoenix.controls.JFXDatePicker;
 import com.jfoenix.controls.JFXTextArea;
-import com.jfoenix.controls.JFXToggleButton;
 import de.jensd.fx.glyphs.fontawesome.FontAwesomeIcon;
 import de.jensd.fx.glyphs.GlyphIcons;
 import haveno.common.util.Tuple2;
@@ -38,12 +37,14 @@ import haveno.desktop.components.AutoTooltipTextField;
 import haveno.desktop.components.AutocompleteComboBox;
 import haveno.desktop.components.BalanceTextField;
 import haveno.desktop.components.BusyAnimation;
+import haveno.desktop.components.ChatIcon;
 import haveno.desktop.components.ExplorerAddressTextField;
 import haveno.desktop.components.ExternalHyperlink;
 import haveno.desktop.components.FundsTextField;
 import haveno.desktop.components.HavenoTextArea;
 import haveno.desktop.components.HavenoTextField;
 import haveno.desktop.components.HyperlinkWithIcon;
+import haveno.desktop.components.InfoAutoTooltipLabel;
 import haveno.desktop.components.InfoInputTextField;
 import haveno.desktop.components.InfoTextField;
 import haveno.desktop.components.InputTextField;
@@ -53,6 +54,7 @@ import haveno.desktop.components.TextFieldWithCopyIcon;
 import haveno.desktop.components.TextFieldWithIcon;
 import haveno.desktop.components.TitledGroupBg;
 import haveno.desktop.components.TxIdTextField;
+import javafx.beans.binding.Bindings;
 import javafx.css.PseudoClass;
 import javafx.geometry.HPos;
 import javafx.geometry.Insets;
@@ -72,12 +74,14 @@ import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
 import javafx.scene.control.ToggleButton;
 import javafx.scene.control.ToggleGroup;
+import javafx.scene.control.Tooltip;
 import javafx.scene.layout.FlowPane;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Pane;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
+import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
 import javafx.scene.text.Text;
 import org.jetbrains.annotations.NotNull;
@@ -968,7 +972,7 @@ public class FormBuilder {
                                                                                                          String toggleButtonTitle) {
 
         InputTextField inputTextField = new InputTextField();
-        ToggleButton toggleButton = new JFXToggleButton();
+        ToggleButton toggleButton = new AutoTooltipSlideToggleButton();
         toggleButton.setText(toggleButtonTitle);
         VBox.setMargin(toggleButton, new Insets(4, 0, 0, 0));
 
@@ -987,7 +991,7 @@ public class FormBuilder {
 
         InputTextField inputTextField = new InputTextField();
         Tuple2<Label, VBox> topLabelWithVBox = addTopLabelWithVBox(gridPane, rowIndex, title, inputTextField, 0);
-        ToggleButton toggleButton = new JFXToggleButton();
+        ToggleButton toggleButton = new AutoTooltipSlideToggleButton();
         toggleButton.setText(toggleButtonTitle);
         HBox hBox = new HBox();
         hBox.getChildren().addAll(topLabelWithVBox.second, toggleButton);
@@ -1283,6 +1287,25 @@ public class FormBuilder {
         GridPane.setColumnIndex(toggleButton, 0);
         GridPane.setMargin(toggleButton, new Insets(top, 0, 0, 0));
         gridPane.getChildren().add(toggleButton);
+
+        return toggleButton;
+    }
+
+    // slide toggle followed by an info icon which shows the given text in a popover on hover
+    public static ToggleButton addSlideToggleButtonWithInfo(GridPane gridPane, int rowIndex, String title, String info) {
+        ToggleButton toggleButton = new AutoTooltipSlideToggleButton();
+        toggleButton.setText(title);
+        InfoAutoTooltipLabel infoIcon = new InfoAutoTooltipLabel("", FontAwesomeIcon.INFO_CIRCLE, ContentDisplay.RIGHT, info, 420);
+        // the toggle's 6px padding plus 2 matches its 8px gap between the switch and the text
+        HBox hBox = new HBox(2, toggleButton, infoIcon);
+        hBox.setAlignment(Pos.CENTER_LEFT);
+        // the box follows the toggle so callers can show and hide the returned button directly
+        hBox.visibleProperty().bind(toggleButton.visibleProperty());
+        hBox.managedProperty().bind(toggleButton.managedProperty());
+        GridPane.setRowIndex(hBox, rowIndex);
+        GridPane.setColumnIndex(hBox, 0);
+        GridPane.setHalignment(hBox, HPos.LEFT);
+        gridPane.getChildren().add(hBox);
 
         return toggleButton;
     }
@@ -2261,6 +2284,41 @@ public class FormBuilder {
         return new Tuple4<>(button, busyAnimation, label, hBox);
     }
 
+    // show the busy animation with a status inside the button, returning the status label
+    public static Label setButtonBusyContent(Button button, BusyAnimation busyAnimation) {
+        button.getStyleClass().add("busy-button");
+        Label idleText = new AutoTooltipLabel();
+        Label busyText = new AutoTooltipLabel();
+        idleText.textProperty().bind(button.textProperty());
+        idleText.setMinWidth(0);
+        busyText.setMinWidth(0);
+        idleText.fontProperty().bind(button.fontProperty());
+        busyText.fontProperty().bind(button.fontProperty());
+        idleText.textFillProperty().bind(button.textFillProperty());
+        busyText.textFillProperty().bind(button.textFillProperty());
+        busyAnimation.setMinSize(14, 14);
+        busyAnimation.setPrefSize(14, 14);
+        busyAnimation.setMaxSize(14, 14);
+        StackPane spinner = new StackPane(busyAnimation);
+        spinner.setMinSize(14, 14);
+        spinner.setPrefSize(14, 14);
+        spinner.setMaxSize(14, 14);
+        HBox progress = new HBox(8, spinner, busyText);
+        progress.setAlignment(Pos.CENTER);
+
+        // measure both states so the busy state never changes the button's size
+        StackPane content = new StackPane(idleText, progress);
+        idleText.visibleProperty().bind(busyAnimation.isRunningProperty().not());
+        progress.visibleProperty().bind(busyAnimation.isRunningProperty());
+        button.setGraphic(content);
+        button.setContentDisplay(ContentDisplay.GRAPHIC_ONLY);
+        button.accessibleTextProperty().bind(Bindings.when(busyAnimation.isRunningProperty())
+                .then(busyText.textProperty()).otherwise(button.textProperty()));
+        busyAnimation.isRunningProperty().addListener((observable, oldValue, running) ->
+                button.pseudoClassStateChanged(PseudoClass.getPseudoClass("busy"), running));
+        return busyText;
+    }
+
 
     ///////////////////////////////////////////////////////////////////////////////////////////
     // Trade: HBox, InputTextField, Label
@@ -2375,22 +2433,11 @@ public class FormBuilder {
                                                               int rowIndex,
                                                               String title,
                                                               double top) {
-        return addTopLabelFlowPane(gridPane, rowIndex, title, top, 0);
-    }
-
-    public static Tuple2<Label, FlowPane> addTopLabelFlowPane(GridPane gridPane,
-                                                              int rowIndex,
-                                                              String title,
-                                                              double top,
-                                                              double bottom) {
         FlowPane flowPane = new FlowPane();
         flowPane.setPadding(new Insets(10, 10, 10, 10));
         flowPane.setVgap(10);
         flowPane.setHgap(10);
         final Tuple2<Label, VBox> topLabelWithVBox = addTopLabelWithVBox(gridPane, rowIndex, title, flowPane, top);
-
-        GridPane.setMargin(topLabelWithVBox.second, new Insets(top + Layout.FLOATING_LABEL_DISTANCE,
-                0, bottom, 0));
 
         return new Tuple2<>(topLabelWithVBox.first, flowPane);
     }
@@ -2491,6 +2538,18 @@ public class FormBuilder {
     public static Label getIconForLabel(FontAwesomeIcon icon, Label label, String fontSize) {
         GlyphsDude.setLabelGlyph(label, icon, fontSize);
         return label;
+    }
+
+    public static Button getChatIconButton() {
+        Button button = new Button("", new ChatIcon());
+        button.setId("icon-button");
+        button.getStyleClass().addAll("chat-icon-button", "a11y-focusable");
+        button.setPrefSize(30, 30);
+        button.setPadding(Insets.EMPTY);
+        String text = Res.get("tradeChat.openChat");
+        button.setTooltip(new Tooltip(text));
+        Accessibility.setName(button, text);
+        return button;
     }
 
     public static Button getIconButton(GlyphIcons icon) {

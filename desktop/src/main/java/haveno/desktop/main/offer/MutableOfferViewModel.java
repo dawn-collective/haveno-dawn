@@ -63,8 +63,6 @@ import haveno.core.xmr.wallet.Restrictions;
 import haveno.desktop.Navigation;
 import haveno.desktop.common.model.ActivatableWithDataModel;
 import haveno.desktop.main.MainView;
-import haveno.desktop.main.funds.FundsView;
-import haveno.desktop.main.funds.deposit.DepositView;
 import haveno.desktop.main.overlays.popups.Popup;
 import haveno.desktop.main.settings.SettingsView;
 import haveno.desktop.main.settings.preferences.PreferencesView;
@@ -352,7 +350,7 @@ public abstract class MutableOfferViewModel<M extends MutableOfferDataModel> ext
                 try {
                     if (!newValue.isEmpty() && !newValue.equals("-")) {
                         double percentage = ParsingUtils.parsePercentStringToDouble(newValue);
-                        if (percentage >= 1 || percentage <= -1) {
+                        if (!OfferRestrictions.isValidMarketPriceMargin(dataModel.getDirection(), percentage)) {
                             marketPriceMarginValidationResult.set(new InputValidator.ValidationResult(false,
                                     Res.get("popup.warning.tooLargePercentageValue")));
                         } else {
@@ -625,31 +623,29 @@ public abstract class MutableOfferViewModel<M extends MutableOfferDataModel> ext
     ///////////////////////////////////////////////////////////////////////////////////////////
 
     void onPlaceOffer(Offer offer, Runnable resultHandler) {
+        errorMessage.set(null);
+        createOfferInProgress = true;
+        createOfferCanceled = false;
+        updateButtonDisableState();
+        updateSpinnerInfo();
+
         ThreadUtils.execute(() -> {
-            errorMessage.set(null);
-            createOfferInProgress = true;
-            createOfferCanceled = false;
-
             dataModel.onPlaceOffer(offer, transaction -> {
-                createOfferInProgress = false;
-                resultHandler.run();
-                if (!createOfferCanceled) placeOfferCompleted.set(true);
-                errorMessage.set(null);
-            }, errMessage -> {
-                createOfferInProgress = false;
-                if (offer.getState() == Offer.State.OFFER_FEE_RESERVED) errorMessage.set(errMessage + Res.get("createOffer.errorInfo"));
-                else errorMessage.set(errMessage);
-
                 UserThread.execute(() -> {
+                    createOfferInProgress = false;
+                    resultHandler.run();
+                    if (!createOfferCanceled) placeOfferCompleted.set(true);
+                    errorMessage.set(null);
+                });
+            }, errMessage -> {
+                UserThread.execute(() -> {
+                    createOfferInProgress = false;
+                    if (offer.getState() == Offer.State.OFFER_FEE_RESERVED) errorMessage.set(errMessage + Res.get("createOffer.errorInfo"));
+                    else errorMessage.set(errMessage);
                     updateButtonDisableState();
                     updateSpinnerInfo();
                     resultHandler.run();
                 });
-            });
-
-            UserThread.execute(() -> {
-                updateButtonDisableState();
-                updateSpinnerInfo();
             });
         }, getClass().getSimpleName());
     }
@@ -709,11 +705,10 @@ public abstract class MutableOfferViewModel<M extends MutableOfferDataModel> ext
         if (dataModel.getIsXmrWalletFunded().get()) {
             updateButtonDisableState();
         } else {
-            new Popup().warning(Res.get("shared.notEnoughFunds",
+            new Popup().information(Res.get("createOffer.fundsBox.sendRemaining",
+                            HavenoUtils.formatXmr(dataModel.getTotalUnallocatedBalance(), true),
                             HavenoUtils.formatXmr(dataModel.totalToPayAsProperty().get(), true),
-                            HavenoUtils.formatXmr(dataModel.getTotalUnallocatedBalance(), true)))
-                    .actionButtonTextWithGoTo("funds.tab.deposit")
-                    .onAction(() -> navigation.navigateTo(MainView.class, FundsView.class, DepositView.class))
+                            HavenoUtils.formatXmr(dataModel.getMissingCoin().get(), true)))
                     .show();
         }
 
@@ -927,6 +922,14 @@ public abstract class MutableOfferViewModel<M extends MutableOfferDataModel> ext
     // revalidate volume only if input was entered, so an untouched field is not flagged prematurely
     private void triggerFocusOutOnVolumeTextField() {
         if (volume.get() == null || volume.get().isEmpty()) return;
+
+        // replace rejected input with the volume derived from amount and price
+        Volume modelVolume = dataModel.getVolume().get();
+        if (modelVolume != null && !isVolumeInputValid(volume.get()).isValid) {
+            ignoreVolumeStringListener = true;
+            volume.set(VolumeUtil.formatVolume(modelVolume));
+            ignoreVolumeStringListener = false;
+        }
         onFocusOutVolumeTextField(true, false);
     }
 
@@ -1034,6 +1037,7 @@ public abstract class MutableOfferViewModel<M extends MutableOfferDataModel> ext
     ///////////////////////////////////////////////////////////////////////////////////////////
 
     public boolean isPriceInRange() {
+        if (!marketPriceMarginValidationResult.get().isValid) return false;
         if (marketPriceMargin.get() != null && !marketPriceMargin.get().isEmpty()) {
             if (Math.abs(ParsingUtils.parsePercentStringToDouble(marketPriceMargin.get())) > preferences.getMaxPriceDistanceInPercent()) {
                 displayPriceOutOfRangePopup();
@@ -1230,6 +1234,8 @@ public abstract class MutableOfferViewModel<M extends MutableOfferDataModel> ext
     }
 
     private void setSecurityDepositToModel() {
+        // the locked field shows a fixed XMR amount, so keep the percent unless the offer takes no deposit
+        if (isMinSecurityDeposit.get() && !dataModel.buyerAsTakerWithoutDeposit.get()) return;
         if (securityDeposit.get() != null && !securityDeposit.get().isEmpty() && !isMinSecurityDeposit.get()) {
             dataModel.setSecurityDepositPct(ParsingUtils.parsePercentStringToDouble(securityDeposit.get()));
         } else {

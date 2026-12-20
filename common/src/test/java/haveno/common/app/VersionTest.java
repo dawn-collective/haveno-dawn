@@ -27,6 +27,10 @@ public class VersionTest {
 
     @Test
     public void testVersionNumber() {
+        assertEquals("D", Version.P2P_NETWORK_VERSION);
+        assertEquals("Haveno-dawn", DawnConfig.APP_NAME);
+        assertEquals(3, DawnConfig.ADMIN_KEYS.size());
+        assertEquals(5, DawnConfig.ARBITRATOR_KEYS.size());
         assertEquals(0, Version.getMajorVersion("0.0.0"));
         assertEquals(1, Version.getMajorVersion("1.0.0"));
 

@@ -26,6 +26,7 @@ import common.utils.JsonUtils;
 import haveno.common.ThreadUtils;
 import haveno.common.Timer;
 import haveno.common.UserThread;
+import haveno.common.config.BaseCurrencyNetwork;
 import haveno.common.config.Config;
 import haveno.common.file.FileUtil;
 import haveno.common.util.Utilities;
@@ -50,6 +51,10 @@ import haveno.core.xmr.setup.MoneroWalletRpcManager;
 import haveno.core.xmr.setup.WalletsSetup;
 import haveno.network.utils.EventThrottler;
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.charset.StandardCharsets;
 import java.math.BigInteger;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -67,16 +72,19 @@ import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import javafx.beans.property.LongProperty;
+import javafx.beans.property.ReadOnlyBooleanProperty;
+import javafx.beans.property.ReadOnlyBooleanWrapper;
 import javafx.beans.value.ChangeListener;
 import monero.common.MoneroError;
 import monero.common.MoneroRpcConnection;
@@ -122,12 +130,15 @@ public class XmrWalletService extends XmrWalletBase {
     public static final int MONERO_LOG_LEVEL = -1; // monero library log level, -1 to disable
     private static final MoneroNetworkType MONERO_NETWORK_TYPE = getMoneroNetworkType();
     private static final MoneroWalletRpcManager MONERO_WALLET_RPC_MANAGER = new MoneroWalletRpcManager();
-    private static final String MONERO_WALLET_RPC_USERNAME = "haveno_user";
-    private static final String MONERO_WALLET_RPC_DEFAULT_PASSWORD = "password"; // only used if account password is null
     private static final String MONERO_WALLET_NAME = "haveno_XMR";
+    private static final String RESTORE_HEIGHT_ATTRIBUTE = "haveno.restoreHeight";
     private static final String KEYS_FILE_POSTFIX = ".keys";
     private static final String ADDRESS_FILE_POSTFIX = ".address.txt";
     private static final int NUM_WALLET_BACKUPS = 3;
+    private final ReentrantReadWriteLock walletLifecycleLock = new ReentrantReadWriteLock(true);
+    private volatile PasswordChange passwordChange;
+
+    private record PasswordChange(String oldPassword, String newPassword, Set<String> remaining, Set<String> skipped, File backupDir) {}
     private static final boolean PRINT_RPC_STACK_TRACE = false;
     private static final long SHUTDOWN_TIMEOUT_MS = 60000;
     private static final long FORCE_CLOSE_TIMEOUT_MS = 15000; // bounded wait since native close can block draining a stalled network request
@@ -149,6 +160,11 @@ public class XmrWalletService extends XmrWalletBase {
 
     public static String getMoneroWalletRpcPath() {
         return getMoneroBinsDir() + File.separator + MONERO_WALLET_RPC_NAME;
+    }
+
+    /** Stop wallet RPC instances which are still running after shutdown, so they cannot lock wallet files afterwards. */
+    public static void stopRemainingWalletRpcInstances() {
+        MONERO_WALLET_RPC_MANAGER.stopRemainingInstances(MoneroWalletRpcManager.SHUTDOWN_TIMEOUT_MS);
     }
 
     private final User user;
@@ -174,15 +190,40 @@ public class XmrWalletService extends XmrWalletBase {
     private EventThrottler logPollErrorRateThrottler = new EventThrottler(HavenoUtils.LOG_POLL_ERROR_PERIOD_MS, TimeUnit.MILLISECONDS);
     private long lastPollTxsTimestamp; 
     private final Object pollLock = new Object();
-    private final Map<String, Future<?>> pendingWalletCloses = new ConcurrentHashMap<>(); // wallets force closing in background by path
+    // retain native handles across service restarts until closing succeeds, including pathless wallets
+    private static final Map<MoneroWallet, PendingWalletClose> PENDING_WALLET_CLOSES = new ConcurrentHashMap<>();
+
+    private static class PendingWalletClose {
+        private final String path;
+        private final FutureTask<Void> task;
+        private boolean started;
+
+        private PendingWalletClose(MoneroWallet wallet, boolean save, String path) {
+            this.path = path;
+            task = new FutureTask<>(() -> {
+                wallet.close(save);
+                PENDING_WALLET_CLOSES.remove(wallet, this);
+                return null;
+            });
+        }
+
+        private synchronized void start() {
+            if (started || task.isDone()) return;
+            Thread thread = new Thread(task, "force-close-wallet");
+            thread.setDaemon(true);
+            thread.start();
+            started = true;
+        }
+    }
+
     private Long cachedHeight;
     private BigInteger cachedBalance;
     private BigInteger cachedAvailableBalance = null;
-    private List<MoneroSubaddress> cachedSubaddresses;
+    private volatile List<MoneroSubaddress> cachedSubaddresses; // read without the wallet lock
     private List<MoneroOutputWallet> cachedOutputs;
-    private List<MoneroTxWallet> cachedTxs;
+    private volatile List<MoneroTxWallet> cachedTxs; // replaced rather than mutated so readers can iterate without the wallet lock
     private boolean isInitializingWallet;
-    private Long walletRestoreHeight; // tracked in-process because wallet rpc cannot report it
+    private final ReadOnlyBooleanWrapper passwordRecoveryRequired = new ReadOnlyBooleanWrapper();
 
     private static final Object WALLET_HEIGHT_MONITOR_LOCK = new Object();
     private static final long WALLET_HEIGHT_MONITOR_PERIOD_SEC = 1200; // request connection change if wallet height is not updated within this period
@@ -215,6 +256,56 @@ public class XmrWalletService extends XmrWalletBase {
         // set monero logging
         if (MONERO_LOG_LEVEL >= 0) MoneroUtils.setLogLevel(MONERO_LOG_LEVEL);
 
+        accountService.addPasswordChangeHandler(CoreAccountService.PasswordChangeTarget.WALLETS, this::changeWalletPasswords);
+        accountService.addListener(new AccountServiceListener() {
+            @Override
+            public void onAccountCreating() {
+                awaitPendingWalletClose(getWalletPath(MONERO_WALLET_NAME)); // a failed save of an interrupted creation may still hold the files
+                if (walletExists(MONERO_WALLET_NAME)) retainWallet(MONERO_WALLET_NAME); // left by a creation from seed interrupted before its account keys
+            }
+
+            @Override
+            public void onPasswordChanged(String oldPassword, String newPassword) {
+                synchronized (walletLock) {
+                    walletLifecycleLock.writeLock().lock();
+                    try {
+                        File currentBackup = passwordChange == null ? null : passwordChange.backupDir();
+                        Set<String> skipped = passwordChange == null ? Set.of() : Set.copyOf(passwordChange.skipped());
+                        passwordChange = null;
+                        try {
+                            try (WalletPasswordRecovery recovery = new WalletPasswordRecovery(walletDir.toPath(), getMoneroNetworkType(),
+                                    Arrays.asList(newPassword, oldPassword, null), newPassword, null)) {
+                                Set<String> protectedBackups = Set.of();
+                                if (currentBackup != null && new File(currentBackup, MONERO_WALLET_NAME + KEYS_FILE_POSTFIX).isFile()) {
+                                    protectedBackups = recovery.rekeyMainWalletBackups(new File(currentBackup, MONERO_WALLET_NAME + KEYS_FILE_POSTFIX).toPath());
+                                }
+                                // retain the flushed copies under the new password, including wallets created during the change
+                                List<String> retained = WalletPasswordChange.cleanupBackups(walletDir, currentBackup, null, protectedBackups, skipped);
+                                accountService.onWalletBackupsRetained(retained);
+                                if (!retained.isEmpty()) log.warn("Retained wallet files and backups: {}. Keep their previous passwords", retained);
+                            }
+                            FileUtil.deleteDirectory(new File(walletDir, ".password-recovery"), null, false);
+                        } catch (IOException e) {
+                            throw new IllegalStateException("Could not update wallet backups", e);
+                        }
+                    } finally {
+                        walletLifecycleLock.writeLock().unlock();
+                    }
+                }
+            }
+
+            @Override
+            public void onPasswordChangeFailed() {
+                walletLifecycleLock.writeLock().lock();
+                try {
+                    passwordChange = null;
+                } finally {
+                    walletLifecycleLock.writeLock().unlock();
+                }
+                UserThread.execute(() -> passwordRecoveryRequired.set(true));
+            }
+        });
+
         // initialize after account open and basic setup
         walletsSetup.addSetupTaskHandler(() -> { // TODO: use something better than legacy WalletSetup for notification to initialize
 
@@ -243,14 +334,6 @@ public class XmrWalletService extends XmrWalletBase {
                     closeMainWallet(true);
                     clearSyncProgress();
                     // TODO: reset more properties?
-                }
-
-                @Override
-                public void onPasswordChanged(String oldPassword, String newPassword) {
-                    log.info(getClass() + "accountservice.onPasswordChanged()");
-                    if (oldPassword == null || oldPassword.isEmpty()) oldPassword = MONERO_WALLET_RPC_DEFAULT_PASSWORD;
-                    if (newPassword == null || newPassword.isEmpty()) newPassword = MONERO_WALLET_RPC_DEFAULT_PASSWORD;
-                    changeWalletPasswords(oldPassword, newPassword);
                 }
             });
         });
@@ -314,7 +397,15 @@ public class XmrWalletService extends XmrWalletBase {
     }
 
     public String getWalletPassword() {
-        return accountService.getPassword() == null ? MONERO_WALLET_RPC_DEFAULT_PASSWORD : accountService.getPassword();
+        return getWalletPassword(MONERO_WALLET_NAME);
+    }
+
+    // the caller holds the wallet lock through the password-dependent operation
+    public String getWalletPassword(String walletName) {
+        accountService.checkPasswordRecovery();
+        PasswordChange change = passwordChange;
+        if (change == null) return normalizeWalletPassword(accountService.getPassword());
+        return change.remaining().contains(walletName) ? change.oldPassword() : change.newPassword();
     }
 
     public boolean walletExists(String walletName) {
@@ -327,18 +418,27 @@ public class XmrWalletService extends XmrWalletBase {
     }
 
     private MoneroWallet createWallet(String walletName, Integer walletRpcPort, boolean applyProxyUri, boolean trustDaemon) {
-        log.info("{}.createWallet({})", getClass().getSimpleName(), walletName);
-        if (isShutDownStarted) throw new IllegalStateException("Cannot create wallet because shutting down");
-        MoneroWalletConfig config = getWalletConfig(walletName);
-        return isNativeLibraryApplied() ? createWalletFull(config, applyProxyUri) : createWalletRpc(config, walletRpcPort, applyProxyUri, trustDaemon);
-    }
-
-    private MoneroWallet createWalletFromSeed(String walletName, Integer walletRpcPort, boolean applyProxyUri, boolean trustDaemon, String seed, long restoreHeight) {
-        log.info("{}.createWalletFromSeed({}, {})", getClass().getSimpleName(), walletName, restoreHeight);
-        if (isShutDownStarted) throw new IllegalStateException("Cannot create wallet because shutting down");
-        if (!isSeedValid(seed)) throw new IllegalArgumentException("Invalid wallet seed");
-        MoneroWalletConfig config = getWalletConfig(walletName).setSeed(seed).setRestoreHeight(restoreHeight);
-        return isNativeLibraryApplied() ? createWalletFull(config, applyProxyUri) : createWalletRpc(config, walletRpcPort, applyProxyUri, trustDaemon);
+        walletLifecycleLock.readLock().lock();
+        try {
+            log.info("{}.createWallet({})", getClass().getSimpleName(), walletName);
+            if (isShutDownStarted) throw new IllegalStateException("Cannot create wallet because shutting down");
+            MoneroWalletConfig config = getWalletConfig(walletName);
+            PasswordChange change = passwordChange;
+            if (change != null) config.setPassword(change.newPassword());
+            MoneroWallet created = isNativeLibraryApplied() ? createWalletFull(config, applyProxyUri) : createWalletRpc(config, walletRpcPort, applyProxyUri, trustDaemon);
+            if (change != null) {
+                try {
+                    backupWalletForPasswordChange(created, walletName, config.getPassword(), change.backupDir(), trustDaemon, false);
+                    change.remaining().remove(walletName);
+                } catch (Throwable e) {
+                    forceCloseWallet(created, created.getPath());
+                    throw e;
+                }
+            }
+            return created;
+        } finally {
+            walletLifecycleLock.readLock().unlock();
+        }
     }
 
     // mainnet genesis timestamp and v2 fork height, to translate between block heights and dates
@@ -400,7 +500,7 @@ public class XmrWalletService extends XmrWalletBase {
                     .setPassword("")
                     .setSeed(seed));
             return true;
-        } catch (MoneroError e) {
+        } catch (Exception e) { // the native library reports an invalid seed with a plain exception
             log.info("Seed failed validation: {}", e.getMessage());
             return false;
         } finally {
@@ -436,6 +536,40 @@ public class XmrWalletService extends XmrWalletBase {
         return isNativeLibraryApplied() ? openWalletFull(config, applyProxyUri) : openWalletRpc(config, walletRpcPort, applyProxyUri, trustDaemon);
     }
 
+    // Create the main wallet from a seed offline, before the account keys exist, so no account is left without its wallet.
+    // Files left by an interrupted creation were set aside when the account started being created.
+    public void createMainWalletFromSeed(String seed, Long restoreHeight, LocalDate restoreDate) {
+        synchronized (walletLock) {
+            if (isShutDownStarted) throw new IllegalStateException("Cannot create wallet because shutting down");
+            if (restoreHeight == null && restoreDate != null) restoreHeight = estimateHeightForDate(restoreDate);
+            long height = restoreHeight == null ? 0 : restoreHeight;
+            log.info("{}.createMainWalletFromSeed(restoreHeight={})", getClass().getSimpleName(), height);
+            MoneroWalletConfig config = getWalletConfig(MONERO_WALLET_NAME).setSeed(seed).setRestoreHeight(height);
+            MoneroWallet created = createWalletOffline(config);
+            try {
+                created.setAttribute(RESTORE_HEIGHT_ATTRIBUTE, Long.toString(height)); // durable even before account data can be persisted
+            } catch (Throwable e) {
+                forceCloseWallet(created, config.getPath());
+                throw e;
+            }
+            closeWallet(created, true);
+            syncWalletFiles(MONERO_WALLET_NAME); // durable before the account keys are written
+        }
+    }
+
+    // Create a wallet without a daemon connection, like seed validation does.
+    private MoneroWallet createWalletOffline(MoneroWalletConfig config) {
+        if (isNativeLibraryApplied()) return MoneroWalletFull.createWallet(config);
+        MoneroWalletRpc walletRpc = startWalletRpcInstance(null, null);
+        try {
+            walletRpc.createWallet(config);
+            return walletRpc;
+        } catch (RuntimeException e) {
+            forceCloseWallet(walletRpc, config.getPath());
+            throw e;
+        }
+    }
+
     // Restore the main wallet from the given seed, scanning from restoreHeight or else restoreDate. The restored wallet
     // is fully created and saved before the current one is backed up and replaced, so failure leaves the current wallet intact.
     public void restoreWalletFromSeed(String seed, Long restoreHeight, LocalDate restoreDate) {
@@ -451,11 +585,12 @@ public class XmrWalletService extends XmrWalletBase {
             String restoreName = MONERO_WALLET_NAME + "_restore";
             completeInterruptedRestore(); // else the only complete wallet files would be deleted
             deleteWalletFiles(restoreName);
-            MoneroWalletConfig config = getWalletConfig(restoreName).setSeed(seed).setRestoreHeight(height);
+            MoneroWalletConfig config = getWalletConfig(restoreName).setPassword(getWalletPassword()).setSeed(seed).setRestoreHeight(height);
             MoneroWallet restored = isNativeLibraryApplied() ? createWalletFull(config, isProxyApplied()) : createWalletRpc(config, null, isProxyApplied(), xmrConnectionService.isTrustedDaemon());
             closeWallet(restored, true);
+            syncWalletFiles(restoreName); // durable before the current wallet is replaced
 
-            // replace the current wallet with the restored wallet, keeping a backup
+            // replace the current wallet with the restored wallet, keeping the current wallet's files
             if (!closeMainWallet(true)) {
 
                 // reopen the wallet with a fresh handle since its state is unknown after a failed close
@@ -466,10 +601,7 @@ public class XmrWalletService extends XmrWalletBase {
             long previousWalletCreationDate = user.getWalletCreationDate();
             user.setWalletCreationDate(estimateHeightTimestamp(height)); // before replacing files, so a replacement completed on startup keeps it
             try {
-                if (walletExists(MONERO_WALLET_NAME)) {
-                    if (!backupWallet(MONERO_WALLET_NAME)) throw new IllegalStateException("Cannot restore wallet because backing up the current wallet failed");
-                    deleteWallet(MONERO_WALLET_NAME);
-                }
+                if (walletExists(MONERO_WALLET_NAME)) retainWallet(MONERO_WALLET_NAME);
                 moveWallet(restoreName, MONERO_WALLET_NAME);
             } catch (RuntimeException e) {
 
@@ -493,7 +625,7 @@ public class XmrWalletService extends XmrWalletBase {
         }
     }
 
-    // Complete a restore from seed interrupted after the current wallet was deleted but before the restored wallet was moved.
+    // Complete a restore from seed interrupted after the current wallet was moved aside but before the restored wallet was moved.
     private void completeInterruptedRestore() {
         String restoreName = MONERO_WALLET_NAME + "_restore";
         if (!walletExists(MONERO_WALLET_NAME) && walletExists(restoreName)) {
@@ -502,13 +634,52 @@ public class XmrWalletService extends XmrWalletBase {
         }
     }
 
+    // Move a replaced wallet's files to a timestamped backup directory, outside the rolling backups which later opens rotate out.
+    private void retainWallet(String walletName) {
+        File dir = new File(walletDir, "backup/replaced-" + System.currentTimeMillis());
+        if (!dir.mkdirs()) throw new RuntimeException("Failed to create wallet backup directory " + Utilities.redactSensitiveInfo(dir.toString()));
+        FileUtil.setOwnerOnlyPermissions(dir.toPath());
+        try {
+            // make the backup directory durable before moving the wallet's files
+            FileUtil.syncDirectory(dir.toPath());
+            FileUtil.syncDirectory(dir.getParentFile().toPath());
+            FileUtil.syncDirectory(walletDir.toPath());
+            moveWallet(walletDir, walletName, dir, walletName);
+            FileUtil.syncDirectory(walletDir.toPath()); // commit the removal before new account keys can be written
+        } catch (IOException e) {
+            throw new IllegalStateException("Could not flush wallet backup directory " + Utilities.redactSensitiveInfo(dir.toString()), e);
+        }
+        log.warn("Retained previous wallet {} in {}", walletName, Utilities.redactSensitiveInfo(dir.toString()));
+    }
+
     // Move a wallet's files to another name within the wallet directory, moving the keys file last since it determines which wallet exists.
     private void moveWallet(String fromName, String toName) {
+        moveWallet(walletDir, fromName, walletDir, toName);
+    }
+
+    private void moveWallet(File fromDir, String fromName, File toDir, String toName) {
         for (String postfix : new String[] {"", ADDRESS_FILE_POSTFIX, KEYS_FILE_POSTFIX}) {
-            File from = new File(walletDir, fromName + postfix);
+            File from = new File(fromDir, fromName + postfix);
             if (!from.exists()) continue; // address file is absent on mainnet
-            File to = new File(walletDir, toName + postfix);
-            if (!from.renameTo(to)) throw new RuntimeException("Failed to move wallet file " + Utilities.redactSensitiveInfo(from.toString()) + " to " + Utilities.redactSensitiveInfo(to.toString()));
+            File to = new File(toDir, toName + postfix);
+            try {
+                FileUtil.atomicReplace(from, to); // a file left behind by an interrupted move is replaced
+                FileUtil.syncFileAndDirectory(to.toPath()); // commit the rename like writeAtomically, which also flushes its metadata on Windows
+            } catch (IOException e) {
+                throw new RuntimeException("Failed to move wallet file " + Utilities.redactSensitiveInfo(from.toString()) + " to " + Utilities.redactSensitiveInfo(to.toString()), e);
+            }
+        }
+    }
+
+    // Flush a closed wallet's files, since wallet2 saves without a durability barrier.
+    private void syncWalletFiles(String walletName) {
+        try {
+            for (String postfix : new String[] {"", ADDRESS_FILE_POSTFIX, KEYS_FILE_POSTFIX}) {
+                File file = new File(walletDir, walletName + postfix);
+                if (file.exists()) FileUtil.syncFileAndDirectory(file.toPath());
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("Could not flush wallet files for " + walletName, e);
         }
     }
 
@@ -522,8 +693,8 @@ public class XmrWalletService extends XmrWalletBase {
     }
 
     private MoneroWalletConfig getWalletConfig(String walletName) {
-        MoneroWalletConfig config = new MoneroWalletConfig().setPath(getWalletPath(walletName)).setPassword(getWalletPassword());
-        if (isNativeLibraryApplied()) config.setNetworkType(getMoneroNetworkType());
+        MoneroWalletConfig config = new MoneroWalletConfig().setPath(getWalletPath(walletName)).setPassword(getWalletPassword(walletName));
+        if (isNativeLibraryApplied()) config.setNetworkType(getMoneroNetworkType()).setRegtest(Config.baseCurrencyNetwork() == BaseCurrencyNetwork.XMR_LOCAL);
         return config;
     }
 
@@ -544,22 +715,44 @@ public class XmrWalletService extends XmrWalletBase {
     }
 
     public void closeWallet(MoneroWallet wallet, boolean save) {
-        log.debug("Closing wallet with path={}, save={}", Utilities.redactSensitiveInfo(wallet.getPath()), save);
-        MoneroError err = null;
-        String path = wallet.getPath();
-        try {
-            if (save && wallet instanceof MoneroWalletRpc) {
-                ((MoneroWalletRpc) wallet).stop(); // saves wallet and stops rpc server
-            } else {
-                wallet.close(save);
+        if (!(wallet instanceof MoneroWalletRpc)) {
+            PendingWalletClose close = registerWalletClose(wallet, save, null);
+            log.debug("Closing wallet with path={}, save={}", Utilities.redactSensitiveInfo(close.path), save);
+            close.task.run();
+            try {
+                close.task.get();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new MoneroError(e);
+            } catch (ExecutionException e) {
+                if (e.getCause() instanceof RuntimeException) throw (RuntimeException) e.getCause();
+                if (e.getCause() instanceof Error) throw (Error) e.getCause();
+                throw new MoneroError(e.getCause());
             }
+            return;
+        }
+
+        String path = wallet.getPath();
+        log.debug("Closing wallet with path={}, save={}", Utilities.redactSensitiveInfo(path), save);
+        MoneroError err = null;
+        try {
+            if (save) ((MoneroWalletRpc) wallet).stop(); // saves wallet and stops rpc server
+            else wallet.close(false);
         } catch (MoneroError e) {
             err = e;
         }
-
-        // stop wallet rpc instance if applicable
-        if (wallet instanceof MoneroWalletRpc) MONERO_WALLET_RPC_MANAGER.stopInstance((MoneroWalletRpc) wallet, path, false);
+        MONERO_WALLET_RPC_MANAGER.stopInstance((MoneroWalletRpc) wallet, path, false);
         if (err != null) throw err;
+    }
+
+    private static PendingWalletClose registerWalletClose(MoneroWallet wallet, boolean save, String path) {
+        return PENDING_WALLET_CLOSES.compute(wallet, (key, pending) -> {
+            if (pending != null && !pending.task.isDone()) return pending;
+            // a failed close rejects getPath(), so retain the path for an explicit retry
+            String walletPath = pending != null && pending.path != null ? pending.path : path;
+            if (walletPath == null && !wallet.isClosed()) walletPath = wallet.getPath();
+            return new PendingWalletClose(wallet, save, walletPath);
+        });
     }
 
     public void forceCloseWallet(MoneroWallet wallet, String path) {
@@ -570,52 +763,91 @@ public class XmrWalletService extends XmrWalletBase {
         if (wallet instanceof MoneroWalletRpc) {
             MONERO_WALLET_RPC_MANAGER.stopInstance((MoneroWalletRpc) wallet, path, true);
         } else {
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(FORCE_CLOSE_TIMEOUT_MS);
+            for (int attempt = 0;; attempt++) {
 
-            // close natively in background with bounded wait, since closing can block draining a stalled network request
-            ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> {
-                Thread thread = new Thread(runnable, "force-close-wallet");
-                thread.setDaemon(true); // do not block application exit
-                return thread;
-            });
-            Future<?> closeTask = executor.submit(() -> wallet.close(false));
-            executor.shutdown();
-            if (path != null) pendingWalletCloses.put(path, closeTask);
-            try {
-                closeTask.get(FORCE_CLOSE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
-            } catch (TimeoutException e) {
-                log.warn("Timeout force closing wallet after {} ms, path={}, will finish closing in background", FORCE_CLOSE_TIMEOUT_MS, Utilities.redactSensitiveInfo(path));
-            } catch (Exception e) {
-                log.warn("Error force closing wallet, path={}: {}", Utilities.redactSensitiveInfo(path), e.getMessage());
-            } finally {
-                if (path != null && closeTask.isDone()) pendingWalletCloses.remove(path, closeTask); // keep entry if still closing so reopening awaits it
+                // register before starting so reopening can observe the native handle
+                PendingWalletClose close = registerWalletClose(wallet, false, path);
+                close.start();
+                try {
+                    close.task.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                    return;
+                } catch (TimeoutException e) {
+                    log.warn("Timeout force closing wallet after {} ms, path={}, will finish closing in background", FORCE_CLOSE_TIMEOUT_MS, Utilities.redactSensitiveInfo(close.path));
+                    return;
+                } catch (Exception e) {
+                    if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+                    log.warn("Error force closing wallet, path={}: {}", Utilities.redactSensitiveInfo(close.path), e.getMessage());
+                    // a failed close retains the native handle, so retry once in case a joined close failed
+                    if (e instanceof InterruptedException || attempt > 0) return;
+                }
             }
         }
     }
 
-    // reopening before a background close finishes fails on the wallet keys file lock, so await any pending close
+    // native locks belong to the process, so a second handle must never open while the first is closing
     private void awaitPendingWalletClose(String path) {
         if (path == null) return;
-        Future<?> pendingClose = pendingWalletCloses.remove(path);
-        if (pendingClose == null || pendingClose.isDone()) return;
-        log.warn("Waiting for wallet to finish closing in background before opening, path={}", Utilities.redactSensitiveInfo(path));
-        long startTime = System.currentTimeMillis();
-        try {
-            pendingClose.get(PENDING_CLOSE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
-            log.info("Done waiting {} ms for wallet to close, path={}", System.currentTimeMillis() - startTime, Utilities.redactSensitiveInfo(path));
-        } catch (Exception e) {
-            log.warn("Error waiting for wallet to finish closing, path={}: {}", Utilities.redactSensitiveInfo(path), e.getMessage());
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PENDING_CLOSE_TIMEOUT_MS);
+        for (Map.Entry<MoneroWallet, PendingWalletClose> entry : PENDING_WALLET_CLOSES.entrySet()) {
+            PendingWalletClose close = entry.getValue();
+            if (!path.equals(close.path)) continue;
+            log.warn("Waiting for wallet to finish closing before opening, path={}", Utilities.redactSensitiveInfo(path));
+            try {
+                close.start(); // resume a registered close whose worker could not start
+                try {
+                    close.task.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                } catch (ExecutionException e) {
+                    // retry cleanup without saving stale state over files replaced since the failed close
+                    close = PENDING_WALLET_CLOSES.computeIfPresent(entry.getKey(), (wallet, pending) ->
+                            pending.task.isDone() ? new PendingWalletClose(wallet, false, pending.path) : pending);
+                    if (close == null) continue; // another caller finished closing it
+                    close.start();
+                    close.task.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                }
+            } catch (Exception e) {
+                if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+                throw new IllegalStateException("Wallet has not closed safely; please retry opening it: " + Utilities.redactSensitiveInfo(path), e);
+            }
         }
     }
 
     public void deleteWallet(String walletName) {
-        assertNotPath(walletName);
-        log.info("{}.deleteWallet({})", getClass().getSimpleName(), walletName);
-        if (!walletExists(walletName)) throw new RuntimeException("Wallet does not exist at path: " + walletName);
-        String path = walletDir.toString() + File.separator + walletName;
-        String redactedPath = Utilities.redactSensitiveInfo(path);
-        if (!new File(path).delete()) throw new RuntimeException("Failed to delete wallet cache file: " + redactedPath);
-        if (!new File(path + KEYS_FILE_POSTFIX).delete()) throw new RuntimeException("Failed to delete wallet keys file: " + redactedPath + KEYS_FILE_POSTFIX);
-        if (!new File(path + ADDRESS_FILE_POSTFIX).delete() && !Config.baseCurrencyNetwork().isMainnet()) throw new RuntimeException("Failed to delete wallet address file: " + redactedPath + ADDRESS_FILE_POSTFIX); // mainnet does not have address file by default
+        walletLifecycleLock.readLock().lock();
+        try {
+            assertNotPath(walletName);
+            log.info("{}.deleteWallet({})", getClass().getSimpleName(), walletName);
+            if (!walletExists(walletName)) throw new RuntimeException("Wallet does not exist at path: " + walletName);
+            String path = walletDir.toString() + File.separator + walletName;
+            String redactedPath = Utilities.redactSensitiveInfo(path);
+            if (!new File(path).delete()) throw new RuntimeException("Failed to delete wallet cache file: " + redactedPath);
+            if (!new File(path + KEYS_FILE_POSTFIX).delete()) throw new RuntimeException("Failed to delete wallet keys file: " + redactedPath + KEYS_FILE_POSTFIX);
+            if (!new File(path + ADDRESS_FILE_POSTFIX).delete() && MONERO_NETWORK_TYPE != MoneroNetworkType.MAINNET) throw new RuntimeException("Failed to delete wallet address file: " + redactedPath + ADDRESS_FILE_POSTFIX); // mainnet does not have address file by default
+        } finally {
+            walletLifecycleLock.readLock().unlock();
+        }
+    }
+
+    public void deleteWalletAndRetainBackup(String walletName) {
+        walletLifecycleLock.readLock().lock();
+        try {
+            assertNotPath(walletName);
+            awaitPendingWalletClose(new File(walletDir, walletName).getPath());
+            if (!backupWallet(walletName)) throw new IllegalStateException("Could not back up wallet " + walletName);
+            try {
+                for (String suffix : List.of("", KEYS_FILE_POSTFIX, ADDRESS_FILE_POSTFIX)) {
+                    File backup = FileUtil.getLatestBackupFile(walletDir, walletName + suffix);
+                    if (backup != null) FileUtil.syncFileAndDirectory(backup.toPath());
+                }
+                FileUtil.syncDirectory(new File(walletDir, "backup").toPath());
+                FileUtil.syncDirectory(walletDir.toPath());
+            } catch (IOException e) {
+                throw new IllegalStateException("Could not flush wallet backup for " + walletName, e);
+            }
+            deleteWallet(walletName);
+        } finally {
+            walletLifecycleLock.readLock().unlock();
+        }
     }
 
     // returns false if backing up any existing wallet file failed
@@ -632,6 +864,17 @@ public class XmrWalletService extends XmrWalletBase {
         FileUtil.deleteRollingBackup(walletDir, walletName);
         FileUtil.deleteRollingBackup(walletDir, walletName + KEYS_FILE_POSTFIX);
         FileUtil.deleteRollingBackup(walletDir, walletName + ADDRESS_FILE_POSTFIX);
+        File[] snapshots = new File(walletDir, "backup").listFiles(file -> file.isDirectory() && file.getName().startsWith("password-change-"));
+        if (snapshots != null) {
+            for (File snapshot : snapshots) {
+                try {
+                    Files.deleteIfExists(new File(snapshot, walletName).toPath());
+                    Files.deleteIfExists(new File(snapshot, walletName + KEYS_FILE_POSTFIX).toPath());
+                } catch (IOException e) {
+                    throw new IllegalStateException("Could not remove recovery copies for wallet " + walletName, e);
+                }
+            }
+        }
     }
 
     private static void assertNotPath(String name) {
@@ -649,11 +892,29 @@ public class XmrWalletService extends XmrWalletBase {
             synchronized (HavenoUtils.getWalletFunctionLock()) {
                 MoneroTxWallet tx = wallet.createTx(txConfig);
                 if (Boolean.TRUE.equals(txConfig.getRelay())) {
-                    cachedTxs.addFirst(tx);
+                    List<MoneroTxWallet> updatedTxs = new ArrayList<>(cachedTxs);
+                    updatedTxs.addFirst(tx);
+                    cachedTxs = updatedTxs;
                     cacheWalletInfo();
                     saveWallet();
                 }
                 return tx;
+            }
+        }
+    }
+
+    public List<MoneroTxWallet> createTxs(MoneroTxConfig txConfig) {
+        synchronized (walletLock) {
+            synchronized (HavenoUtils.getWalletFunctionLock()) {
+                List<MoneroTxWallet> txs = wallet.createTxs(txConfig);
+                if (Boolean.TRUE.equals(txConfig.getRelay())) {
+                    List<MoneroTxWallet> updatedTxs = new ArrayList<>(cachedTxs);
+                    for (MoneroTxWallet tx : txs) updatedTxs.addFirst(tx);
+                    cachedTxs = updatedTxs;
+                    cacheWalletInfo();
+                    saveWallet();
+                }
+                return txs;
             }
         }
     }
@@ -667,7 +928,9 @@ public class XmrWalletService extends XmrWalletBase {
             synchronized (HavenoUtils.getWalletFunctionLock()) {
                 List<MoneroTxWallet> txs = wallet.sweepUnlocked(txConfig);
                 if (Boolean.TRUE.equals(txConfig.getRelay())) {
-                    for (MoneroTxWallet tx : txs) cachedTxs.addFirst(tx);
+                    List<MoneroTxWallet> updatedTxs = new ArrayList<>(cachedTxs);
+                    for (MoneroTxWallet tx : txs) updatedTxs.addFirst(tx);
+                    cachedTxs = updatedTxs;
                     cacheWalletInfo();
                     saveWallet();
                 }
@@ -688,6 +951,15 @@ public class XmrWalletService extends XmrWalletBase {
      * Freeze reserved outputs and thaw unreserved outputs.
      */
     public void fixReservedOutputs() {
+        fixReservedOutputs(null);
+    }
+
+    /**
+     * Freeze reserved outputs and thaw unreserved outputs.
+     *
+     * @param expectedKeyImages key images whose thawing is expected and logged at info instead of warn (optional)
+     */
+    public void fixReservedOutputs(Collection<String> expectedKeyImages) {
         synchronized (walletLock) {
 
             // collect reserved outputs including split outputs awaiting reserve txs
@@ -697,7 +969,7 @@ public class XmrWalletService extends XmrWalletBase {
             for (OpenOffer openOffer : openOffers) reservedKeyImages.addAll(openOfferManager.getSplitOutputKeyImages(openOffer));
 
             freezeReservedOutputs(reservedKeyImages);
-            thawUnreservedOutputs(reservedKeyImages);
+            thawUnreservedOutputs(reservedKeyImages, expectedKeyImages);
         }
     }
 
@@ -741,7 +1013,7 @@ public class XmrWalletService extends XmrWalletBase {
         }
     }
 
-    private void thawUnreservedOutputs(Set<String> reservedKeyImages) {
+    private void thawUnreservedOutputs(Set<String> reservedKeyImages, Collection<String> expectedKeyImages) {
         synchronized (walletLock) {
 
             // ensure wallet is open
@@ -758,10 +1030,16 @@ public class XmrWalletService extends XmrWalletBase {
                     .map(output -> output.getKeyImage().getHex())
                     .collect(Collectors.toSet());
             unreservedFrozenKeyImages.removeAll(reservedKeyImages);
-            if (!unreservedFrozenKeyImages.isEmpty()) {
-                log.warn("Thawing frozen outputs which are not reserved for offer or trade: " + unreservedFrozenKeyImages);
-                thawOutputs(unreservedFrozenKeyImages);
-            }
+            if (unreservedFrozenKeyImages.isEmpty()) return;
+
+            // log expected releases at info and anything else at warn
+            Set<String> expectedThaws = expectedKeyImages == null ? new HashSet<String>() : new HashSet<String>(expectedKeyImages);
+            expectedThaws.retainAll(unreservedFrozenKeyImages);
+            Set<String> unexpectedThaws = new HashSet<String>(unreservedFrozenKeyImages);
+            unexpectedThaws.removeAll(expectedThaws);
+            if (!expectedThaws.isEmpty()) log.info("Thawing frozen outputs which are expected to be unreserved: " + expectedThaws);
+            if (!unexpectedThaws.isEmpty()) log.warn("Thawing frozen outputs which are not reserved for offer or trade: " + unexpectedThaws);
+            thawOutputs(unreservedFrozenKeyImages);
         }
     }
 
@@ -819,17 +1097,19 @@ public class XmrWalletService extends XmrWalletBase {
         List<MoneroTxWallet> nonPoolTxs = wallet.getTxs(new MoneroTxQuery().setIncludeOutputs(true).setInTxPool(false));
 
         // replace non-pool txs in cache
+        List<MoneroTxWallet> updatedTxs = new ArrayList<>(cachedTxs);
         for (MoneroTxWallet nonPoolTx : nonPoolTxs) {
             boolean replaced = false;
-            for (int i = 0; i < cachedTxs.size(); i++) {
-                if (cachedTxs.get(i).getHash().equals(nonPoolTx.getHash())) {
-                    cachedTxs.set(i, nonPoolTx);
+            for (int i = 0; i < updatedTxs.size(); i++) {
+                if (updatedTxs.get(i).getHash().equals(nonPoolTx.getHash())) {
+                    updatedTxs.set(i, nonPoolTx);
                     replaced = true;
                     break;
                 }
             }
-            if (!replaced) cachedTxs.add(nonPoolTx);
+            if (!replaced) updatedTxs.add(nonPoolTx);
         }
+        cachedTxs = updatedTxs;
     }
 
     private List<Integer> getSubaddressesWithExactInput(BigInteger amount) {
@@ -1184,7 +1464,15 @@ public class XmrWalletService extends XmrWalletBase {
     private XmrAddressEntry getNewAddressEntryAux(String offerId, XmrAddressEntry.Context context) {
         synchronized (walletLock) {
             synchronized (addressEntryLock) {
-                MoneroSubaddress subaddress = wallet.createSubaddress(0);
+                MoneroWallet sourceWallet = wallet;
+                if (sourceWallet == null) throw new WalletUnavailableException("Main wallet is not available");
+                MoneroSubaddress subaddress;
+                try {
+                    subaddress = sourceWallet.createSubaddress(0);
+                } catch (Exception e) {
+                    if (wallet != sourceWallet) throw new WalletUnavailableException("Main wallet changed while creating an address", e);
+                    throw e;
+                }
                 XmrAddressEntry entry = new XmrAddressEntry(subaddress.getIndex(), subaddress.getAddress(), context, offerId, null);
                 log.info("Add new XmrAddressEntry {}", entry);
                 xmrAddressEntryList.addAddressEntry(entry);
@@ -1194,6 +1482,10 @@ public class XmrWalletService extends XmrWalletBase {
     }
 
     public XmrAddressEntry getFreshAddressEntry() {
+        synchronized (addressEntryLock) { // reuse an unused entry without waiting on the wallet
+            List<XmrAddressEntry> unusedAddressEntries = getUnusedAddressEntries();
+            if (!unusedAddressEntries.isEmpty()) return unusedAddressEntries.get(0);
+        }
         synchronized (walletLock) { // wallet lock first, since a new subaddress may be created
             synchronized (addressEntryLock) {
                 List<XmrAddressEntry> unusedAddressEntries = getUnusedAddressEntries();
@@ -1486,14 +1778,24 @@ public class XmrWalletService extends XmrWalletBase {
             StringBuilder sb = new StringBuilder();
             sb.append("Primary address: ").append(wallet.getPrimaryAddress()).append("\n");
             sb.append("Wallet height: ").append(getHeight()).append("\n");
-            sb.append("Public view key: ").append(wallet.getPublicViewKey()).append("\n");
-            sb.append("Public spend key: ").append(wallet.getPublicSpendKey()).append("\n");
+            appendKeyIfSupported(sb, "Public view key", wallet::getPublicViewKey);
+            appendKeyIfSupported(sb, "Public spend key", wallet::getPublicSpendKey);
             if (includePrivKeys) {
                 sb.append("Seed: ").append(wallet.getSeed()).append("\n");
                 sb.append("Private view key: ").append(wallet.getPrivateViewKey()).append("\n");
                 sb.append("Private spend key: ").append(wallet.getPrivateSpendKey()).append("\n");
             }
             return sb.toString();
+        }
+    }
+
+    // monero-wallet-rpc release-v0.18 does not support querying public keys
+    private static void appendKeyIfSupported(StringBuilder sb, String label, Supplier<String> getter) {
+        try {
+            String key = getter.get();
+            sb.append(label).append(": ").append(key).append("\n");
+        } catch (MoneroRpcError e) {
+            if (e.getMessage() == null || !e.getMessage().startsWith("key_type")) throw e;
         }
     }
 
@@ -1522,6 +1824,31 @@ public class XmrWalletService extends XmrWalletBase {
     public MoneroTxWallet getTx(String txId) {
         List<MoneroTxWallet> txs = getTxs(new MoneroTxQuery().setIncludeOutputs(true).setHash(txId));
         return txs.isEmpty() ? null : txs.get(0);
+    }
+
+    public void setTxNote(String txId, String note) {
+        synchronized (walletLock) {
+            if (wallet == null) throw new IllegalStateException("Cannot set transaction note because the wallet is not open");
+            String previousNote = wallet.getTxNote(txId);
+            try {
+                wallet.setTxNote(txId, note);
+                saveWallet();
+            } catch (Exception e) {
+                try {
+                    wallet.setTxNote(txId, previousNote);
+                    saveWallet(); // the failed save may have stored the new note before its response was lost
+                } catch (Exception rollbackError) {
+                    if (e != rollbackError) e.addSuppressed(rollbackError);
+                }
+                throw e;
+            }
+            if (cachedTxs != null) {
+                String cachedNote = note.isEmpty() ? null : note;
+                cachedTxs = cachedTxs.stream()
+                        .map(tx -> txId.equals(tx.getHash()) ? tx.copy().setBlock(tx.getBlock()).setNote(cachedNote) : tx)
+                        .collect(Collectors.toList());
+            }
+        }
     }
 
     public BigInteger getBalance() {
@@ -1583,7 +1910,7 @@ public class XmrWalletService extends XmrWalletBase {
     public static MoneroNetworkType getMoneroNetworkType() {
         switch (Config.baseCurrencyNetwork()) {
         case XMR_LOCAL:
-            return MoneroNetworkType.TESTNET;
+            return MoneroNetworkType.MAINNET; // regtest uses mainnet address encoding
         case XMR_STAGENET:
             return MoneroNetworkType.STAGENET;
         case XMR_MAINNET:
@@ -1622,25 +1949,8 @@ public class XmrWalletService extends XmrWalletBase {
             if (isProcessingRequestConnectionSwitchSynchronous) return;
             
             // process off thread; notifier can hold a daemon lock, so taking walletLock here could deadlock
-            ThreadUtils.submitToPool(() -> {
-                if (wasWalletSynced && !isSyncing()) {
-                    onConnectionChanged(connection);
-                } else {
-
-                    // check if ignored
-                    if (wallet == null || isShutDownStarted) return;
-                    if (HavenoUtils.connectionConfigsEqual(connection, wallet.getDaemonConnection())) {
-                        updatePollPeriod();
-                        return;
-                    }
-
-                    // force restart main wallet if connection changed while syncing
-                    if (isSyncing()) {
-                        log.warn("Force restarting main wallet because connection changed while syncing");
-                        forceRestartMainWallet();
-                    }
-                }
-            });
+            MoneroWallet sourceWallet = wallet;
+            ThreadUtils.submitToPool(() -> onConnectionChanged(connection, sourceWallet));
         });
 
         // initialize main wallet when daemon synced
@@ -1649,16 +1959,43 @@ public class XmrWalletService extends XmrWalletBase {
         initMainWalletIfConnected();
     }
 
+    private void onConnectionChanged(MoneroRpcConnection connection, MoneroWallet sourceWallet) {
+        if (isShutDownStarted) return;
+        if (wasWalletSynced && !isSyncing()) {
+            onConnectionChanged(connection);
+            return;
+        }
+        if (sourceWallet == null || wallet != sourceWallet || connection != xmrConnectionService.getConnection()) return;
+
+        // preserve the current sync's proxy choice until onFirstSync applies AFTER_SYNC
+        MoneroRpcConnection sourceConnection = sourceWallet.getDaemonConnection();
+        MoneroRpcConnection walletConnection = connection == null ? null : new MoneroRpcConnection(connection);
+        if (walletConnection != null) xmrConnectionService.applyWalletProxyUri(walletConnection, MONERO_WALLET_NAME, sourceConnection != null && sourceConnection.getProxyUri() != null);
+        if (HavenoUtils.connectionConfigsEqual(walletConnection, sourceConnection)) {
+            updatePollPeriod();
+            return;
+        }
+
+        // stay off walletLock so a connection change can abort the sync holding it
+        if (isSyncing()) {
+            log.warn("Force restarting main wallet because connection changed while syncing");
+            forceRestartMainWallet();
+        }
+    }
+
     private void startWalletHeightMonitor() {
         synchronized (WALLET_HEIGHT_MONITOR_LOCK) {
             if (walletHeightMonitorTimer != null) walletHeightMonitorTimer.stop();
             walletHeightMonitorTimer = UserThread.runPeriodically(() -> {
                 ThreadUtils.execute(() -> {
                     try {
-                        if (System.currentTimeMillis() - lastWalletHeightMonitorUpdate >= WALLET_HEIGHT_MONITOR_PERIOD_SEC * 1000) {
-                            log.warn("Requesting connection change because main wallet height has not updated in over {} minutes", (double) WALLET_HEIGHT_MONITOR_PERIOD_SEC / (double) 60);
-                            requestConnectionSwitchSynchronous(null);
-                            lastWalletHeightMonitorUpdate = System.currentTimeMillis();
+                        synchronized (requestConnectionSwitchSynchronousLock) {
+                            if (isSyncing()) return; // active sync already has its own timeout
+                            if (System.currentTimeMillis() - lastWalletHeightMonitorUpdate >= WALLET_HEIGHT_MONITOR_PERIOD_SEC * 1000) {
+                                log.warn("Requesting connection change because main wallet height has not updated in over {} minutes", (double) WALLET_HEIGHT_MONITOR_PERIOD_SEC / (double) 60);
+                                xmrConnectionService.requestConnectionSwitch(null, this); // preserve normal listener handling instead of suppressing it
+                                lastWalletHeightMonitorUpdate = System.currentTimeMillis();
+                            }
                         }
                     } catch (Throwable t) {
                         log.warn("Error in wallet height monitor: {}\n", t.getMessage(), t);
@@ -1699,6 +2036,7 @@ public class XmrWalletService extends XmrWalletBase {
                     break;
                 } catch (Exception e) {
                     if (isShutDownStarted) return;
+                    if (accountService.isPasswordRecoveryRequired() || WalletPasswordChange.isPasswordError(e)) throw e;
                     log.warn("Error opening or creating main wallet, attempt={}/{}: {}", i + 1, MAX_SYNC_ATTEMPTS, e.getMessage());
                     if (i + 1 >= MAX_SYNC_ATTEMPTS) {
                         log.warn("Failed to open or create main wallet after {} attempts: {}", MAX_SYNC_ATTEMPTS, e.getMessage());
@@ -1722,18 +2060,19 @@ public class XmrWalletService extends XmrWalletBase {
                     // repeatedly attempt to sync wallet on startup, otherwise open application
                     long initialSyncTimeoutMs = getInitialSyncTimeoutMs();
                     for (int i = 0; i < MAX_SYNC_ATTEMPTS; i++) {
+                        MoneroRpcConnection sourceConnection = xmrConnectionService.getConnection();
                         try {
                             doPollWallet(initialSyncTimeoutMs);
                             break;
                         } catch (Exception e) { // error is logged when polling
                             if (isShutDownStarted) return;
                             if (i + 1 >= MAX_SYNC_ATTEMPTS) {
-                                log.warn("Opening application without syncing main wallet after {} attempts, last error: {}", MAX_SYNC_ATTEMPTS, e.getMessage());
+                                log.warn("Opening application without syncing main wallet after {} attempts, last monerod={}, last error: {}", MAX_SYNC_ATTEMPTS, sourceConnection == null ? null : sourceConnection.getUri(), e.getMessage());
                                 HavenoUtils.setTopError("Could not sync main wallet on startup.\n\nError: " + e.getMessage());
                                 UserThread.execute(() -> onWalletServiceInitialized());
                             } else {
                                 initialSyncTimeoutMs = Math.min(XmrWalletBase.SYNC_TIMEOUT_MS, initialSyncTimeoutMs * 2);
-                                log.warn("Retrying to sync main wallet on startup in {}s, attempt={}/{}, last error: {}", INIT_WALLET_DELAY_MS / 1000, i + 2, MAX_SYNC_ATTEMPTS, e.getMessage());
+                                log.warn("Retrying to sync main wallet on startup in {}s, attempt={}/{}, last monerod={}, last error: {}", INIT_WALLET_DELAY_MS / 1000, i + 2, MAX_SYNC_ATTEMPTS, sourceConnection == null ? null : sourceConnection.getUri(), e.getMessage());
                                 HavenoUtils.waitFor(INIT_WALLET_DELAY_MS); // wait before retrying
                             }
                         }
@@ -1789,6 +2128,10 @@ public class XmrWalletService extends XmrWalletBase {
             return walletFull;
         } catch (Exception e) {
             String errorMsg = "Could not create wallet '" + Utilities.redactSensitiveInfo(config.getPath()) + "': " + e.getMessage();
+            if (WalletPasswordChange.isPasswordError(e)) {
+                UserThread.execute(() -> passwordRecoveryRequired.set(true));
+                errorMsg += ". Close Haveno and run the recovery tool with the passwords used during the failed change; see docs/password-recovery.md";
+            }
             log.warn(errorMsg + "\n", e);
             if (walletFull != null) forceCloseWallet(walletFull, config.getPath());
             throw new WalletUnavailableException(errorMsg, e);
@@ -1798,6 +2141,7 @@ public class XmrWalletService extends XmrWalletBase {
     private MoneroWalletFull openWalletFull(MoneroWalletConfig config, boolean applyProxyUri) {
         awaitPendingWalletClose(config.getPath());
         MoneroWalletFull walletFull = null;
+        Throwable openFailure = null;
         try {
 
             // configure wallet connection
@@ -1806,84 +2150,30 @@ public class XmrWalletService extends XmrWalletBase {
 
             // try opening wallet
             config.setNetworkType(getMoneroNetworkType());
-            config.setServer(connection);
             log.debug("Opening full wallet '{}' with monerod={}, proxyUri={}", Utilities.redactSensitiveInfo(config.getPath()), connection.getUri(), connection.getProxyUri());
             try {
                 walletFull = MoneroWalletFull.openWallet(config);
-            } catch (Exception e) {
-                if (isShutDownStarted) throw e;
-                log.warn("Failed to open full wallet '{}', attempting to use backup cache files, error={}", Utilities.redactSensitiveInfo(config.getPath()), e.getMessage());
-                boolean retrySuccessful = false;
-                try {
-                    
-                    // rename wallet cache to backup
-                    String cachePath = walletDir.toString() + File.separator + getWalletName(config.getPath());
-                    File originalCacheFile = new File(cachePath);
-                    if (originalCacheFile.exists()) originalCacheFile.renameTo(new File(cachePath + ".backup"));
-
-                    // try opening wallet with backup cache files in descending order
-                    List<File> backupCacheFiles = FileUtil.getBackupFiles(walletDir, getWalletName(config.getPath()));
-                    Collections.reverse(backupCacheFiles);
-                    for (File backupCacheFile : backupCacheFiles) {
-                        try {
-                            FileUtil.copyFile(backupCacheFile, new File(cachePath));
-                            walletFull = MoneroWalletFull.openWallet(config);
-                            log.warn("Successfully opened full wallet using backup cache");
-                            retrySuccessful = true;
-                            break;
-                        } catch (Exception e2) {
-
-                            // delete cache file if failed to open
-                            File cacheFile = new File(cachePath);
-                            if (cacheFile.exists()) cacheFile.delete();
-                            File unportableCacheFile = new File(cachePath + ".unportable");
-                            if (unportableCacheFile.exists()) unportableCacheFile.delete();
-                        }
-                    }
-
-                    // handle success or failure
-                    File originalCacheBackup = new File(cachePath + ".backup");
-                    if (retrySuccessful) {
-                        if (originalCacheBackup.exists()) originalCacheBackup.delete(); // delete original wallet cache backup
-                    } else {
-
-                        // retry opening wallet after cache deleted
-                        try {
-                            log.warn("Failed to open full wallet '{}' using backup cache files, retrying with cache deleted", Utilities.redactSensitiveInfo(config.getPath()));
-                            walletFull = MoneroWalletFull.openWallet(config);
-                            log.warn("Successfully opened full wallet after cache deleted");
-                            retrySuccessful = true;
-                        } catch (Exception e2) {
-                            // ignore
-                        }
-
-                        // handle success or failure
-                        if (retrySuccessful) {
-                            if (originalCacheBackup.exists()) originalCacheBackup.delete(); // delete original wallet cache backup
-                        } else {
-    
-                            // restore original wallet cache
-                            log.warn("Failed to open full wallet '{}' after deleting cache, restoring original cache", Utilities.redactSensitiveInfo(config.getPath()));
-                            File cacheFile = new File(cachePath);
-                            if (cacheFile.exists()) cacheFile.delete();
-                            if (originalCacheBackup.exists()) originalCacheBackup.renameTo(new File(cachePath));
-    
-                            // throw original exception
-                            throw e;
-                        }
-                    }
-                } catch (Exception e2) {
-                    throw e; // throw original exception
-                }
+            } catch (Throwable e) {
+                // preserve the original cache; a split password can look like corrupt serialized data
+                UserThread.execute(() -> passwordRecoveryRequired.set(true));
+                openFailure = e;
+                throw e;
             }
+            walletFull.setDaemonConnection(connection, config.isTrustedDaemon());
             if (walletFull.getDaemonConnection() != null) walletFull.getDaemonConnection().setPrintStackTrace(PRINT_RPC_STACK_TRACE);
             log.debug("Done opening full wallet " + Utilities.redactSensitiveInfo(config.getPath()));
             return walletFull;
-        } catch (Exception e) {
+        } catch (Throwable e) {
             String errorMsg = "Could not open full wallet '" + Utilities.redactSensitiveInfo(config.getPath()) + "': " + e.getMessage();
+            if (WalletPasswordChange.isPasswordError(e)) {
+                UserThread.execute(() -> passwordRecoveryRequired.set(true));
+                errorMsg += ". Close Haveno and run the recovery tool with the passwords used during the failed change; see docs/password-recovery.md";
+            }
             log.warn(errorMsg + "\n", e);
             if (walletFull != null) forceCloseWallet(walletFull, config.getPath());
-            throw new WalletUnavailableException(errorMsg, e);
+            if (e instanceof Error) throw (Error) e;
+            if (e == openFailure && !failedBeforeReadingFiles(e)) throw new WalletUnavailableException(unreadableWalletMessage(Utilities.redactSensitiveInfo(config.getPath()), e), e);
+            throw new WalletUnavailableException(errorMsg + ". Wallet files were preserved; use password recovery if a change was interrupted", e);
         }
     }
 
@@ -1929,6 +2219,7 @@ public class XmrWalletService extends XmrWalletBase {
 
     private MoneroWalletRpc openWalletRpc(MoneroWalletConfig config, Integer port, boolean applyProxyUri, boolean trustDaemon) {
         MoneroWalletRpc walletRpc = null;
+        Throwable openFailure = null;
         try {
 
             // get daemon connection from service
@@ -1951,81 +2242,44 @@ public class XmrWalletService extends XmrWalletBase {
             log.debug("Opening RPC wallet '{}' with monerod={}, proxyUri={}", config.getPath(), connection.getUri(), connection.getProxyUri());
             try {
                 walletRpc.openWallet(config);
-            } catch (Exception e) {
-                if (isShutDownStarted) throw e;
-                log.warn("Failed to open RPC wallet '{}', attempting to use backup cache files, error={}", config.getPath(), e.getMessage());
-                boolean retrySuccessful = false;
-                try {
-                    
-                    // rename wallet cache to backup
-                    String cachePath = walletDir.toString() + File.separator + config.getPath();
-                    File originalCacheFile = new File(cachePath);
-                    if (originalCacheFile.exists()) originalCacheFile.renameTo(new File(cachePath + ".backup"));
-
-                    // try opening wallet with backup cache files in descending order
-                    List<File> backupCacheFiles = FileUtil.getBackupFiles(walletDir, config.getPath());
-                    Collections.reverse(backupCacheFiles);
-                    for (File backupCacheFile : backupCacheFiles) {
-                        try {
-                            FileUtil.copyFile(backupCacheFile, new File(cachePath));
-                            walletRpc.openWallet(config);
-                            log.warn("Successfully opened RPC wallet using backup cache");
-                            retrySuccessful = true;
-                            break;
-                        } catch (Exception e2) {
-
-                            // delete cache file if failed to open
-                            File cacheFile = new File(cachePath);
-                            if (cacheFile.exists()) cacheFile.delete();
-                            File unportableCacheFile = new File(cachePath + ".unportable");
-                            if (unportableCacheFile.exists()) unportableCacheFile.delete();
-                        }
-                    }
-
-                    // handle success or failure
-                    File originalCacheBackup = new File(cachePath + ".backup");
-                    if (retrySuccessful) {
-                        if (originalCacheBackup.exists()) originalCacheBackup.delete(); // delete original wallet cache backup
-                    } else {
-
-                        // retry opening wallet after cache deleted
-                        try {
-                            log.warn("Failed to open RPC wallet '{}' using backup cache files, retrying with cache deleted", config.getPath());
-                            walletRpc.openWallet(config);
-                            log.warn("Successfully opened RPC wallet after cache deleted");
-                            retrySuccessful = true;
-                        } catch (Exception e2) {
-                            // ignore
-                        }
-
-                        // handle success or failure
-                        if (retrySuccessful) {
-                            if (originalCacheBackup.exists()) originalCacheBackup.delete(); // delete original wallet cache backup
-                        } else {
-    
-                            // restore original wallet cache
-                            log.warn("Failed to open RPC wallet '{}' after deleting cache, restoring original cache", config.getPath());
-                            File cacheFile = new File(cachePath);
-                            if (cacheFile.exists()) cacheFile.delete();
-                            if (originalCacheBackup.exists()) originalCacheBackup.renameTo(new File(cachePath));
-    
-                            // throw original exception
-                            throw e;
-                        }
-                    }
-                } catch (Exception e2) {
-                    throw e; // throw original exception
-                }
+            } catch (Throwable e) {
+                // preserve the original cache; a split password can look like corrupt serialized data
+                UserThread.execute(() -> passwordRecoveryRequired.set(true));
+                openFailure = e;
+                throw e;
             }
             setDaemonConnection(walletRpc, connection, trustDaemon);
             walletRpc.getDaemonConnection().setPrintStackTrace(PRINT_RPC_STACK_TRACE);
             log.debug("Done opening RPC wallet " + config.getPath());
             return walletRpc;
-        } catch (Exception e) {
+        } catch (Throwable e) {
             if (walletRpc != null) forceCloseWallet(walletRpc, config.getPath());
+            if (e instanceof Error) throw (Error) e;
             if (!isShutDownStarted) log.warn("Could not open RPC wallet '{}': {}\n", config.getPath(), e.getMessage(), e);
+            if (WalletPasswordChange.isPasswordError(e)) {
+                UserThread.execute(() -> passwordRecoveryRequired.set(true));
+                throw new WalletUnavailableException("Could not open wallet '" + config.getPath() + "': invalid password. Close Haveno and run the recovery tool with the passwords used during the failed change; see docs/password-recovery.md", e);
+            }
+            // a structured open_wallet error means the server rejected the wallet files; transport failures carry no method
+            if (e == openFailure && e instanceof MoneroRpcError && ((MoneroRpcError) e).getRpcMethod() != null && !failedBeforeReadingFiles(e)) {
+                throw new WalletUnavailableException(unreadableWalletMessage(config.getPath(), e), e);
+            }
             throw new WalletUnavailableException("Could not open wallet '" + config.getPath() + "'. Please close Haveno, stop all monero-wallet-rpc processes in your task manager, and restart Haveno.\n\nError message: " + e.getMessage(), e);
         }
+    }
+
+    // wallet2 reports a keys file held by another wallet process or a failed daemon setup before reading the files
+    private static boolean failedBeforeReadingFiles(Throwable e) {
+        String message = e.getMessage();
+        return message != null && (message.contains("opened by another wallet program") || message.contains("failed to initialize the wallet"));
+    }
+
+    private static String unreadableWalletMessage(String walletName, Throwable e) {
+        return "Could not open wallet '" + walletName + "': the wallet files are unreadable or use a different password. Close Haveno and run the recovery tool with every password used, or restore the wallet files from a backup; see docs/password-recovery.md\n\nError message: " + e.getMessage();
+    }
+
+    public ReadOnlyBooleanProperty passwordRecoveryRequiredProperty() {
+        return passwordRecoveryRequired.getReadOnlyProperty();
     }
 
     /** Install monero-wallet-rpc from resources if missing, or if updating and the resource differs. */
@@ -2059,17 +2313,17 @@ public class XmrWalletService extends XmrWalletBase {
         // build command to start monero-wallet-rpc
         List<String> cmd = new ArrayList<>(Arrays.asList( // modifiable list
                 getMoneroWalletRpcPath(),
-                "--rpc-login",
-                MONERO_WALLET_RPC_USERNAME + ":" + MONERO_WALLET_RPC_DEFAULT_PASSWORD,
-                "--wallet-dir", walletDir.toString()));
+                "--rpc-bind-ip", "127.0.0.1",
+                "--no-initial-sync",
+                "--wallet-dir", walletDir.getAbsolutePath()));
 
         // omit --mainnet flag since it does not exist
         if (MONERO_NETWORK_TYPE != MoneroNetworkType.MAINNET) {
             cmd.add("--" + MONERO_NETWORK_TYPE.toString().toLowerCase());
         }
 
-        // testnet may use custom hard fork heights
-        if (MONERO_NETWORK_TYPE == MoneroNetworkType.TESTNET) {
+        // regtest activates the latest hard fork at height 1
+        if (Config.baseCurrencyNetwork() == BaseCurrencyNetwork.XMR_LOCAL) {
             cmd.add("--allow-mismatched-daemon-version");
         }
 
@@ -2140,34 +2394,172 @@ public class XmrWalletService extends XmrWalletBase {
     }
 
     private void changeWalletPasswords(String oldPassword, String newPassword) {
-
-        // create task to change main wallet password
-        List<Runnable> tasks = new ArrayList<Runnable>();
-        tasks.add(() -> {
+        Set<String> remaining = new HashSet<>();
+        synchronized (walletLock) {
+            walletLifecycleLock.writeLock().lock();
             try {
-                getInitializedWallet().changePassword(oldPassword, newPassword);
-                saveWallet();
-            } catch (Exception e) {
-                log.warn("Error changing main wallet password: " + e.getMessage() + "\n", e);
+                // finish wallet creations and main-wallet replacement before taking the disk snapshot
+                File[] files = walletDir.listFiles((dir, name) -> name.endsWith(KEYS_FILE_POSTFIX));
+                if (files == null) throw new IllegalStateException("Cannot enumerate wallet keys for password change");
+                for (File file : files) remaining.add(file.getName().substring(0, file.getName().length() - KEYS_FILE_POSTFIX.length()));
+                Set<String> pending = ConcurrentHashMap.newKeySet();
+                pending.addAll(remaining);
+                passwordChange = new PasswordChange(normalizeWalletPassword(oldPassword), normalizeWalletPassword(newPassword), pending, ConcurrentHashMap.newKeySet(),
+                        new File(walletDir, "backup/password-change-" + UUID.randomUUID()));
+            } finally {
+                walletLifecycleLock.writeLock().unlock();
+            }
+            remaining.remove(MONERO_WALLET_NAME);
+            remaining.remove(MONERO_WALLET_NAME + "_restore"); // owned by the main wallet lock
+            remaining.remove(MONERO_WALLET_NAME + "_seed_validation"); // temporary, random-password validation wallet
+            try {
+                if (walletExists(MONERO_WALLET_NAME)) {
+                    boolean trustDaemon = wallet != null && xmrConnectionService.isTrustedDaemon(wallet.getDaemonConnection());
+                    changeWalletPassword(MONERO_WALLET_NAME, wallet, newPassword, trustDaemon);
+                }
+            } catch (Throwable e) {
+                if (accountService.isPasswordRecoveryRequired()) {
+                    wallet = null;
+                    stopPolling();
+                }
                 throw e;
             }
-        });
+            String restoreName = MONERO_WALLET_NAME + "_restore";
+            if (walletExists(restoreName)) changeWalletPassword(restoreName, null, newPassword, false);
+        }
+        for (Trade trade : HavenoUtils.tradeManager.getAllTrades()) {
+            remaining.remove(trade.getWalletName());
+            trade.changeWalletPassword(newPassword);
+        }
+        for (String walletName : remaining) {
+            walletLifecycleLock.writeLock().lock();
+            try {
+                // a trade can delete its wallet and unregister after the disk snapshot
+                if (!walletExists(walletName) && !new File(walletDir, walletName).exists()) continue;
+                try {
+                    changeWalletPassword(walletName, null, newPassword, false);
+                } catch (Throwable e) {
+                    // wallets outside current trades may predate earlier password changes, which only re-keyed trade wallets
+                    if (accountService.isPasswordRecoveryRequired() || !WalletPasswordChange.isPasswordError(e)) throw e;
+                    log.warn("Skipping password change for wallet {} which does not open with the current password", walletName);
+                    passwordChange.skipped().add(walletName);
+                }
+            } finally {
+                walletLifecycleLock.writeLock().unlock();
+            }
+        }
+        log.info("Done changing all wallet passwords");
+    }
 
-        // create tasks to change trade wallet passwords
-        List<Trade> trades = HavenoUtils.tradeManager.getAllTrades();
-        for (Trade trade : trades) {
-            tasks.add(() -> {
-                synchronized (trade.getWalletLock()) {
-                    if (trade.walletExists()) {
-                        trade.changeWalletPassword(oldPassword, newPassword); // TODO (woodser): this unnecessarily connects and syncs unopen wallets and leaves open
+    private static String normalizeWalletPassword(String password) {
+        return WalletPasswordChange.normalizePassword(password);
+    }
+
+    public boolean isPasswordRecoveryRequired() {
+        return accountService.isPasswordRecoveryRequired();
+    }
+
+    // the caller holds the owning wallet lock; temporary handles never start trade polling or synchronization
+    public void changeWalletPassword(String walletName, MoneroWallet openWallet, String newPassword, boolean trustDaemon) {
+        if (isShutDownStarted) throw new IllegalStateException("Cannot change wallet password because shutdown has started");
+        String current = getWalletPassword(walletName);
+        String target = normalizeWalletPassword(newPassword);
+        MoneroWallet temporary = null;
+        Throwable failure = null;
+        boolean opened = openWallet != null;
+        try {
+            MoneroWallet changing = openWallet;
+            if (changing == null) {
+                if (!new File(walletDir, walletName).isFile()) {
+                    throw new IllegalStateException("Wallet cache is missing for " + walletName
+                            + ". Restore its cache from backup or use password recovery before changing the password");
+                }
+                MoneroWalletConfig config = getWalletConfig(walletName).setPassword(current);
+                if (isNativeLibraryApplied()) {
+                    awaitPendingWalletClose(config.getPath());
+                    temporary = MoneroWalletFull.openWallet(config);
+                } else {
+                    MoneroWalletRpc rpc = startWalletRpcInstance(null, null);
+                    temporary = rpc;
+                    rpc.stopSyncing();
+                    rpc.openWallet(config);
+                }
+                changing = temporary;
+                opened = true;
+            }
+            PasswordChange change = passwordChange;
+            File backupDir = change == null ? new File(walletDir, "backup/password-change-" + UUID.randomUUID()) : change.backupDir();
+            backupWalletForPasswordChange(changing, walletName, current, backupDir, trustDaemon, false);
+            changing.changePassword(current, target); // stores the keys and cache
+            backupWalletForPasswordChange(changing, walletName, target, backupDir, trustDaemon, true);
+            if (passwordChange != null) passwordChange.remaining().remove(walletName);
+        } catch (Throwable e) {
+            failure = e;
+            if (opened || !WalletPasswordChange.isPasswordError(e)) accountService.requirePasswordRecovery(); // a rejected open leaves the wallet unchanged
+            if (openWallet != null) forceCloseWallet(openWallet, getWalletPath(walletName));
+            throw e;
+        } finally {
+            if (temporary != null && !opened) {
+                forceCloseWallet(temporary, getWalletPath(walletName)); // stop an RPC instance whose open was rejected
+            } else if (temporary != null) {
+                try {
+                    closeWallet(temporary, false);
+                } catch (Exception closeError) {
+                    accountService.requirePasswordRecovery();
+                    forceCloseWallet(temporary, getWalletPath(walletName));
+                    if (failure == null) throw closeError;
+                    if (failure != closeError) failure.addSuppressed(closeError);
+                }
+            }
+        }
+    }
+
+    // the caller holds the owning wallet lock; never open a second descriptor for a live native keys file
+    // stored indicates the wallet files already reflect its in-memory state
+    private void backupWalletForPasswordChange(MoneroWallet changing, String walletName, String password, File backupDir, boolean trustDaemon, boolean stored) {
+        try {
+            byte[][] data;
+            if (changing instanceof MoneroWalletFull) {
+                data = ((MoneroWalletFull) changing).getData();
+            } else if (changing instanceof MoneroWalletRpc) {
+                MoneroWalletRpc rpc = (MoneroWalletRpc) changing;
+                List<MoneroWalletListenerI> listeners = new ArrayList<>(rpc.getListeners());
+                MoneroRpcConnection connection = rpc.getDaemonConnection();
+                if (!stored) rpc.changePassword(password, password); // rewrite keys so in-memory state such as the multisig flag survives the reopen
+                // progress polling uses this handle's monitor without needing the owning wallet lock
+                synchronized (rpc) {
+                    rpc.close(false); // Windows denies access to an open RPC wallet's keys file
+                    try {
+                        Path keys = new File(walletDir, walletName + KEYS_FILE_POSTFIX).toPath();
+                        Path cache = new File(walletDir, walletName).toPath();
+                        FileUtil.syncFileAndDirectory(keys);
+                        FileUtil.syncFileAndDirectory(cache);
+                        data = new byte[][] { Files.readAllBytes(keys), Files.readAllBytes(cache) };
+                    } finally {
+                        rpc.openWallet(new MoneroWalletConfig().setPath(walletName).setPassword(password));
+                        if (connection != null) setDaemonConnection(rpc, connection, trustDaemon);
+                        for (MoneroWalletListenerI listener : listeners) rpc.addListener(listener);
                     }
                 }
-            });
+            } else {
+                throw new IllegalArgumentException("Unsupported wallet backend");
+            }
+            Files.createDirectories(backupDir.toPath());
+            FileUtil.writeAtomically(new File(backupDir, walletName).toPath(), data[1]);
+            FileUtil.writeAtomically(new File(backupDir, walletName + KEYS_FILE_POSTFIX).toPath(), data[0]);
+            // a seed restore can reuse the main-wallet filename for a different wallet
+            if (MONERO_WALLET_NAME.equals(walletName)) {
+                String address = changing.getPrimaryAddress();
+                if (address != null) FileUtil.writeAtomically(new File(backupDir, WalletPasswordChange.MAIN_WALLET_ID_FILE).toPath(), WalletPasswordChange.getMainWalletId(address).getBytes(StandardCharsets.UTF_8));
+            }
+            FileUtil.syncDirectory(backupDir.getParentFile().toPath());
+            FileUtil.syncDirectory(walletDir.toPath());
+            // wallet2 canonicalizes the cache path when rekeying, including for keys-only native wallets
+            Path cache = new File(walletDir, walletName).toPath();
+            if (!Files.exists(cache)) FileUtil.writeAtomically(cache, data[1]);
+        } catch (IOException e) {
+            throw new IllegalStateException("Could not preserve recovery copies for wallet " + walletName, e);
         }
-
-        // execute tasks in parallel
-        ThreadUtils.awaitTasks(tasks, Math.min(10, 1 + trades.size()));
-        log.info("Done changing all wallet passwords");
     }
 
     private MoneroWallet openOrCreateMainWallet() {
@@ -2184,28 +2576,27 @@ public class XmrWalletService extends XmrWalletBase {
                 completeInterruptedRestore(); // else a new wallet would be created
                 if (walletExists(MONERO_WALLET_NAME)) {
                     wallet = openWallet(MONERO_WALLET_NAME, rpcBindPort, isProxyApplied, xmrConnectionService.isTrustedDaemon());
+
+                    // a wallet created from seed before the user data was read has no creation date yet
+                    if (user.getWalletCreationDate() == 0) {
+                        try {
+                            String stored = wallet.getAttribute(RESTORE_HEIGHT_ATTRIBUTE);
+                            if (stored != null) {
+                                long height = Long.parseLong(stored);
+                                if (height >= 0) user.setWalletCreationDate(estimateHeightTimestamp(height));
+                            }
+                        } catch (Exception e) {
+                            log.warn("Could not read wallet restore height: {}", e.getMessage());
+                        }
+                    }
                 } else {
                     if (!Boolean.TRUE.equals(xmrConnectionService.isConnected())) throw new RuntimeException("Cannot create main wallet because there is no connection to Monero daemon");
-                    String importSeed = accountService.getWalletImportSeed();
-                    if (importSeed == null) {
-                        wallet = createWallet(MONERO_WALLET_NAME, rpcBindPort, isProxyApplied, xmrConnectionService.isTrustedDaemon());
+                    wallet = createWallet(MONERO_WALLET_NAME, rpcBindPort, isProxyApplied, xmrConnectionService.isTrustedDaemon());
 
-                        // set wallet creation date to yesterday to guarantee complete restore
-                        LocalDateTime localDateTime = LocalDate.now().atStartOfDay().minusDays(1);
-                        long date = localDateTime.toEpochSecond(ZoneOffset.UTC);
-                        user.setWalletCreationDate(date);
-                    } else {
-
-                        // import wallet from seed with the user's restore height, estimated offline from a restore date
-                        Long importHeight = accountService.getWalletImportRestoreHeight();
-                        LocalDate importDate = accountService.getWalletImportRestoreDate();
-                        if (importHeight == null && importDate != null) importHeight = estimateHeightForDate(importDate);
-                        long restoreHeight = importHeight == null ? 0 : importHeight;
-                        walletRestoreHeight = restoreHeight;
-                        wallet = createWalletFromSeed(MONERO_WALLET_NAME, rpcBindPort, isProxyApplied, xmrConnectionService.isTrustedDaemon(), importSeed, restoreHeight);
-                        user.setWalletCreationDate(estimateHeightTimestamp(restoreHeight));
-                        accountService.setWalletImportDetails(null, null, null);
-                    }
+                    // set wallet creation date to yesterday to guarantee complete restore
+                    LocalDateTime localDateTime = LocalDate.now().atStartOfDay().minusDays(1);
+                    long date = localDateTime.toEpochSecond(ZoneOffset.UTC);
+                    user.setWalletCreationDate(date);
                 }
 
                 // set state from wallet, reporting the restore height while syncing towards it
@@ -2284,7 +2675,20 @@ public class XmrWalletService extends XmrWalletBase {
 
     public void handleMainWalletError(Exception e, MoneroRpcConnection sourceConnection, int numAttempts) {
         if (HavenoUtils.isUnresponsive(e)) forceCloseMainWallet(); // wallet can be stuck a while
-        if (numAttempts % TradeProtocol.REQUEST_CONNECTION_SWITCH_EVERY_NUM_ATTEMPTS == 0) requestConnectionSwitchSynchronous(sourceConnection); // request connection switch every n attempts
+        // bounded transaction retries can exhaust their attempts before the normal switch cooldown expires
+        if (numAttempts % TradeProtocol.REQUEST_CONNECTION_SWITCH_EVERY_NUM_ATTEMPTS == 0) requestConnectionSwitchSynchronous(sourceConnection, true);
+
+        // transaction retries hold walletLock, so apply even a concurrent switch whose listener is waiting on that lock
+        if (!isShutDownStarted && accountService.isAccountOpen()) {
+            MoneroRpcConnection connection = xmrConnectionService.getConnection();
+            if (connection != null) {
+                try {
+                    onConnectionChanged(connection);
+                } catch (Exception connectionError) {
+                    log.warn("Error applying connection to main wallet during transaction retry: {}", connectionError.getMessage());
+                }
+            }
+        }
         initMainWallet();
     }
 
@@ -2354,14 +2758,14 @@ public class XmrWalletService extends XmrWalletBase {
     // height syncing begins from: the restore height when it is ahead of the wallet height
     @Override
     protected long getSyncFromHeight() {
-        Long restoreHeight = walletRestoreHeight; // mixed long/Long ternary would unbox and NPE when null
+        Long restoreHeight = null;
         if (wallet instanceof MoneroWalletFull) restoreHeight = ((MoneroWalletFull) wallet).getRestoreHeight();
         if (restoreHeight == null && user.getWalletCreationDate() > 0) {
 
             // recover the restore height from the wallet creation date, which encodes it
             restoreHeight = estimateTimestampHeight(user.getWalletCreationDate());
             Long targetHeight = xmrConnectionService.getTargetHeight();
-            if (targetHeight != null) restoreHeight = Math.min(restoreHeight, targetHeight);
+            if (targetHeight != null) restoreHeight = Math.min(restoreHeight, targetHeight - 1); // target height is one past the chain height
         }
         return restoreHeight == null ? walletHeight.get() : Math.max(walletHeight.get(), restoreHeight);
     }
@@ -2420,7 +2824,7 @@ public class XmrWalletService extends XmrWalletBase {
             // skip polling if trades are reserving main wallet (disable if testnet or too long since last poll)
             List<Trade> tradesReservingMainWallet = HavenoUtils.tradeManager.getTradesReservingMainWallet();
             boolean lastPollWithinTolerance = System.currentTimeMillis() - lastPollTxsTimestamp <= POLL_TXS_TOLERANCE_MS;
-            if (!tradesReservingMainWallet.isEmpty() && lastPollWithinTolerance && !Config.baseCurrencyNetwork().isTestnet()) {
+            if (!tradesReservingMainWallet.isEmpty() && lastPollWithinTolerance && !Config.baseCurrencyNetwork().isLocal()) {
                 List<String> tradeIds = tradesReservingMainWallet.stream().map(Trade::getShortId).collect(Collectors.toList());
                 log.info("Skipping main wallet poll because trades are reserving main wallet: " + tradeIds);
                 return;
@@ -2520,7 +2924,7 @@ public class XmrWalletService extends XmrWalletBase {
         }
 
         // log wallet balances
-        if (getMoneroNetworkType() != MoneroNetworkType.MAINNET) {
+        if (!Config.baseCurrencyNetwork().isMainnet()) {
             BigInteger balance = getBalance();
             BigInteger unlockedBalance = getAvailableBalance();
             log.info("Monero wallet unlocked balance={}, pending balance={}, total balance={}", unlockedBalance, balance.subtract(unlockedBalance), balance);
@@ -2560,19 +2964,21 @@ public class XmrWalletService extends XmrWalletBase {
         return HavenoUtils.havenoSetup.getWalletInitialized().get();
     }
 
-    public boolean requestConnectionSwitchSynchronous(MoneroRpcConnection sourceConnection) {
+    private boolean requestConnectionSwitchSynchronous(MoneroRpcConnection sourceConnection) {
+        return requestConnectionSwitchSynchronous(sourceConnection, false);
+    }
+
+    private boolean requestConnectionSwitchSynchronous(MoneroRpcConnection sourceConnection, boolean skipCooldown) {
         synchronized (requestConnectionSwitchSynchronousLock) {
             isProcessingRequestConnectionSwitchSynchronous = true;
             try {
-                if (xmrConnectionService.requestConnectionSwitch(sourceConnection, this)) {
-                    onConnectionChanged(xmrConnectionService.getConnection()); // handle connection change on same thread
-                    return true;
-                }
-                return false;
+                if (!xmrConnectionService.requestConnectionSwitch(sourceConnection, this, skipCooldown)) return false;
             } finally {
                 isProcessingRequestConnectionSwitchSynchronous = false;
             }
         }
+        onConnectionChanged(xmrConnectionService.getConnection()); // handle on same thread, off the switch lock since callers can hold walletLock
+        return true;
     }
 
     private void onNewBlock(long height) {

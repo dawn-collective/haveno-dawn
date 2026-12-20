@@ -21,6 +21,7 @@ import com.google.common.base.CaseFormat;
 import com.google.common.base.Charsets;
 
 import common.utils.GenUtils;
+import haveno.common.app.DawnConfig;
 import haveno.common.config.Config;
 import haveno.common.crypto.CryptoException;
 import haveno.common.crypto.Hash;
@@ -100,15 +101,15 @@ public class HavenoUtils {
     private static final String RELEASE_DATE = "25-05-2024 00:00:00"; // optionally set to release date of the network in format dd-mm-yyyy to impose temporary limits, etc. e.g. "25-05-2024 00:00:00"
     public static final int RELEASE_LIMIT_DAYS = 60; // number of days to limit sell offers to max buy limit for new accounts
     public static final int WARN_ON_OFFER_EXCEEDS_UNSIGNED_BUY_LIMIT_DAYS = 182; // number of days to warn if sell offer exceeds unsigned buy limit
-    public static final int ARBITRATOR_ACK_TIMEOUT_SECONDS = 60;
+    public static final int ARBITRATOR_ACK_TIMEOUT_SECONDS = DawnConfig.ARBITRATOR_ACK_SECONDS;
 
     // configure fees
     public static final boolean ARBITRATOR_ASSIGNS_TRADE_FEE_ADDRESS = true;
     public static final double PENALTY_FEE_PCT = 0.25; // charge 25% of security deposit for penalty
-    private static final double MAKER_FEE_PCT_CRYPTO = 0.0015;
-    private static final double TAKER_FEE_PCT_CRYPTO = 0.005;
-    private static final double MAKER_FEE_PCT_TRADITIONAL = 0.0015; // NOTE: cloned offers will only work across crypto and traditional currencies if they use the same maker fee
-    private static final double TAKER_FEE_PCT_TRADITIONAL = 0.0075;
+    private static final double MAKER_FEE_PCT_CRYPTO = DawnConfig.MAKER_FEE;
+    private static final double TAKER_FEE_PCT_CRYPTO = DawnConfig.TAKER_FEE;
+    private static final double MAKER_FEE_PCT_TRADITIONAL = DawnConfig.MAKER_FEE; // NOTE: cloned offers will only work across crypto and traditional currencies if they use the same maker fee
+    private static final double TAKER_FEE_PCT_TRADITIONAL = DawnConfig.TAKER_FEE;
     private static final double MAKER_FEE_FOR_TAKER_WITHOUT_DEPOSIT_PCT_CRYPTO = MAKER_FEE_PCT_CRYPTO + TAKER_FEE_PCT_CRYPTO; // can customize maker's fee when no deposit from taker
     private static final double MAKER_FEE_FOR_TAKER_WITHOUT_DEPOSIT_PCT_TRADITIONAL = MAKER_FEE_PCT_TRADITIONAL + TAKER_FEE_PCT_TRADITIONAL;
     public static final double MINER_FEE_TOLERANCE_FACTOR = 5.0; // miner fees must be within 5x of each other
@@ -119,7 +120,7 @@ public class HavenoUtils {
     public static final int PRIVATE_OFFER_PASSPHRASE_NUM_WORDS = 8; // number of words in a private offer passphrase
     private static final boolean GENERAL_PRIVATE_OFFERS_ENABLED = true; // allow private offers with a buyer deposit (false = no-deposit sell offers only); requires a mandatory update to change
     public static final boolean RECOMMEND_CONFIRMATIONS_BEFORE_SENDING_PAYMENT = true; // recommend waiting additional confirmations before sending payment
-    public static final long ARBITRATOR_IDLE_SYNC_PERIOD_MS = Config.baseCurrencyNetwork().isTestnet() ? 75000 : 12 * 60 * 60 * 1000; // refresh arbitrator trade wallets once every 12 hours
+    public static final long ARBITRATOR_IDLE_SYNC_PERIOD_MS = Config.baseCurrencyNetwork().isLocal() ? 75000 : 12 * 60 * 60 * 1000; // refresh arbitrator trade wallets once every 12 hours
 
     public static boolean isGeneralPrivateOffersEnabled() {
         return GENERAL_PRIVATE_OFFERS_ENABLED;
@@ -573,7 +574,7 @@ public class HavenoUtils {
     public static String getGlobalTradeFeeAddress() {
         switch (Config.baseCurrencyNetwork()) {
         case XMR_LOCAL:
-            return "Bd37nTGHjL3RvPxc9dypzpWiXQrPzxxG4RsWAasD9CV2iZ1xfFZ7mzTKNDxWBfsqQSUimctAsGtTZ8c8bZJy35BYL9jYj88";
+            return "87JzVW4vxiBRvPxc9dypzpWiXQrPzxxG4RsWAasD9CV2iZ1xfFZ7mzTKNDxWBfsqQSUimctAsGtTZ8c8bZJy35BYLAvv34b";
         case XMR_STAGENET:
             return "5B11hTJdG2XDNwjdKGLRxwSLwDhkbGg7C7UEAZBxjE6FbCeRMjudrpNACmDNtWPiSnNfjDQf39QRjdtdgoL69txv81qc2Mc";
         case XMR_MAINNET:
@@ -586,7 +587,7 @@ public class HavenoUtils {
     public static String getBurnAddress() {
         switch (Config.baseCurrencyNetwork()) {
         case XMR_LOCAL:
-            return "Bd37nTGHjL3RvPxc9dypzpWiXQrPzxxG4RsWAasD9CV2iZ1xfFZ7mzTKNDxWBfsqQSUimctAsGtTZ8c8bZJy35BYL9jYj88";
+            return "87JzVW4vxiBRvPxc9dypzpWiXQrPzxxG4RsWAasD9CV2iZ1xfFZ7mzTKNDxWBfsqQSUimctAsGtTZ8c8bZJy35BYLAvv34b";
         case XMR_STAGENET:
             return "577XbZ8yGfrWJM3aAoCpHVgDCm5higshGVJBb4ZNpTYARp8rLcCdcA1J8QgRfFWTzmJ8QgRfFWTzmJ8QgRfFWTzmCbXF9hd";
         case XMR_MAINNET:
@@ -641,7 +642,7 @@ public class HavenoUtils {
     public static boolean connectionConfigsEqual(MoneroRpcConnection c1, MoneroRpcConnection c2) {
         if (c1 == c2) return true;
         if (c1 == null) return false;
-        return c1.equals(c2); // equality considers uri, username, and password
+        return c1.equals(c2); // equality includes credentials, proxy, and TLS verification
     }
 
     // TODO: move to monero-java MoneroTxWallet
@@ -660,7 +661,7 @@ public class HavenoUtils {
 
     public static int getDefaultMoneroPort() {
         if (Config.baseCurrencyNetwork().isMainnet()) return 18081;
-        else if (Config.baseCurrencyNetwork().isTestnet()) return 28081;
+        else if (Config.baseCurrencyNetwork().isLocal()) return 28081;
         else if (Config.baseCurrencyNetwork().isStagenet()) return 38081;
         else throw new RuntimeException("Base network is not local testnet, stagenet, or mainnet");
     }
@@ -693,7 +694,7 @@ public class HavenoUtils {
         return t != null && t.getMessage() != null && t.getMessage().contains("Failed to parse");
     }
 
-    private static boolean isStaleData(Throwable t) {
+    public static boolean isStaleData(Throwable t) {
         return t != null && t.getMessage() != null && t.getMessage().contains("stale data");
     }
 
@@ -714,8 +715,13 @@ public class HavenoUtils {
         return isNotEnoughMoney(t) || isTxNotPossible(t) || isMultisigError(t);
     }
 
+    // a sweep reports no unlocked balance if no output is worth its fee
     public static boolean isNotEnoughMoney(Throwable t) {
-        return t.getMessage() != null && t.getMessage().toLowerCase().contains("not enough");
+        if (t.getMessage() == null) return false;
+        String message = t.getMessage().toLowerCase();
+        return message.contains("not enough") || message.contains("no unlocked balance")
+                || message.contains("transaction cannot pay for itself")
+                || message.contains("empty list given for subaddresses indices to sweep");
     }
 
     public static boolean isTxNotPossible(Throwable t) {
@@ -732,6 +738,10 @@ public class HavenoUtils {
     
     public static void playChimeSound() {
         playAudioFile("chime.wav");
+    }
+
+    public static void playChatSound() {
+        playAudioFile("chat.wav");
     }
 
     public static void playCashRegisterSound() {
@@ -799,7 +809,7 @@ public class HavenoUtils {
                 convertedStream.close();
                 audioInputStream.close();
             } catch (Exception e) {
-                e.printStackTrace();
+                log.warn("Failed to play sound {}: {}", fileName, e.getMessage(), e);
             }
         }).start();
     }

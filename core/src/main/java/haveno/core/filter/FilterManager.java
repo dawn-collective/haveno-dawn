@@ -21,6 +21,7 @@ import static com.google.common.base.Preconditions.checkNotNull;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.inject.Inject;
 import com.google.inject.name.Named;
+import haveno.common.app.DawnConfig;
 import haveno.common.app.DevEnv;
 import haveno.common.app.Version;
 import haveno.common.config.Config;
@@ -32,7 +33,6 @@ import haveno.core.payment.payload.PaymentMethod;
 import haveno.core.provider.ProvidersRepository;
 import haveno.core.user.Preferences;
 import haveno.core.user.User;
-import haveno.core.xmr.nodes.XmrNodes;
 import haveno.network.p2p.NodeAddress;
 import haveno.network.p2p.P2PService;
 import haveno.network.p2p.P2PServiceListener;
@@ -136,7 +136,7 @@ public class FilterManager {
                     "02d3beb1293ca2ca14e6d42ca8bd18089a62aac62fd6bb23923ee6ead46ac60fba",
                     "0374dd70f3fa6e47ec5ab97932e1cec6233e98e6ae3129036b17118650c44fd3de");
         case XMR_MAINNET:
-            return List.of();
+            return DawnConfig.ADMIN_KEYS;
         default:
             throw new RuntimeException("Unhandled base currency network: " + Config.baseCurrencyNetwork());
         }
@@ -547,6 +547,7 @@ public class FilterManager {
         // We do not require strict guarantees here (e.g. clocks not synced) as only trusted developers have the key
         // for deploying filters and this is only in place to avoid unintended situations of multiple filters
         // from multiple devs or if same dev publishes new filter from different app without the persisted devFilter.
+        preferences.setPublicMoneroNodesBlocked(newFilter.isPreventPublicXmrNetwork());
         filterProperty.set(newFilter);
 
         // Seed nodes are requested at startup before we get the filter so we only apply the banned
@@ -561,12 +562,6 @@ public class FilterManager {
 
         //TODO should be moved to client with listening on onFilterAdded
         providersRepository.applyBannedNodes(priceRelayNodes);
-
-        //TODO should be moved to client with listening on onFilterAdded
-        if (newFilter.isPreventPublicXmrNetwork() &&
-                preferences.getMoneroNodesOptionOrdinal() == XmrNodes.MoneroNodesOption.PUBLIC.ordinal()) {
-            preferences.setMoneroNodesOptionOrdinal(XmrNodes.MoneroNodesOption.PROVIDED.ordinal());
-        }
 
         listeners.forEach(e -> e.onFilterAdded(newFilter));
     }
@@ -592,6 +587,7 @@ public class FilterManager {
         if (filter.equals(user.getDevelopersFilter())) {
             user.setDevelopersFilter(null);
         }
+        preferences.setPublicMoneroNodesBlocked(false);
         filterProperty.set(null);
     }
 

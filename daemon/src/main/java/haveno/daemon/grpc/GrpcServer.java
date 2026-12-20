@@ -32,13 +32,14 @@ import haveno.network.p2p.network.TorNetworkNodeNetlayer;
 import static io.grpc.ServerInterceptors.interceptForward;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.InetSocketAddress;
 import java.util.concurrent.TimeUnit;
 import io.grpc.Metadata;
 import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import io.grpc.ServerInterceptor;
 import io.grpc.Server;
-import io.grpc.ServerBuilder;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import lombok.extern.slf4j.Slf4j;
 
 @Singleton
@@ -82,7 +83,7 @@ public class GrpcServer {
         this.config = config;
         this.coreAccountService = coreAccountService;
         this.networkNode = networkNode;
-        this.server = ServerBuilder.forPort(config.apiPort)
+        this.server = NettyServerBuilder.forAddress(new InetSocketAddress(config.apiBindAddress, config.apiPort))
                 .addService(shutdownService)
                 .intercept(passwordAuthInterceptor)
                 .addService(interceptForward(accountService, config.disableRateLimits ? interceptors() : accountService.interceptors()))
@@ -124,6 +125,7 @@ public class GrpcServer {
         coreAccountService.addListener(new AccountServiceListener() {
             @Override public void onAccountDeleted(Runnable onShutdown) { shutdown(); }
             @Override public void onAccountRestored(Runnable onShutdown) { shutdown(); }
+            @Override public void onWalletRestored(Runnable onShutdown) { shutdown(); }
         });
         try {
             server.start();
@@ -134,15 +136,20 @@ public class GrpcServer {
         if (config.apiHiddenService) publishHiddenService();
     }
 
-    // publish before login so remote clients can open the account, else on the tor started after login with persisted settings applied (e.g. bridges)
+    // honor persisted bridge settings unless the operator explicitly allows pre-login tor startup
     private void publishHiddenService() {
         if (!(networkNode instanceof TorNetworkNodeNetlayer)) {
             log.error("Cannot publish api hidden service without Haveno's tor");
             return;
         }
-        if (!coreAccountService.isAccountOpen()) {
+        if (!coreAccountService.isAccountOpen() &&
+                (config.torControlPort != Config.UNSPECIFIED_PORT || config.apiHiddenServiceBeforeLogin)) {
+            if (config.torControlPort == Config.UNSPECIFIED_PORT)
+                log.warn("Publishing the API before login with {}; encrypted bridge preferences cannot be applied to this Tor session",
+                        config.torrcFile != null || !config.torrcOptions.isEmpty() ? "startup torrc configuration" : "default Tor settings");
             publishHiddenServiceWithRetry();
         } else {
+            log.info("Waiting for Tor startup with persisted settings before publishing the API hidden service");
             networkNode.addSetupListener(new SetupListener() {
                 @Override public void onTorNodeReady() { publishHiddenServiceWithRetry(); }
                 @Override public void onSetupFailed(Throwable throwable) { publishHiddenServiceWithRetry(); } // retry until tor is available

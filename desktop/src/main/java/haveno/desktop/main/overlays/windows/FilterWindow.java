@@ -67,7 +67,6 @@ public class FilterWindow extends Overlay<FilterWindow> {
         width = 1000;
 
         createGridPane();
-        gridPane.setMaxHeight(Double.MAX_VALUE); // the base overlay caps the height with a scroll pane
         addHeadLine();
         addContent();
         applyStyles();
@@ -212,7 +211,7 @@ public class FilterWindow extends Overlay<FilterWindow> {
                     addDevFilter(removeFilterMessageButton, privKeyString, newFilter);
                 }
             } else {
-                new Popup().warning(Res.get("shared.invalidKey")).onClose(this::blurAgain).show();
+                new Popup().warning(Res.get("shared.invalidKey")).show();
             }
         });
 
@@ -222,7 +221,7 @@ public class FilterWindow extends Overlay<FilterWindow> {
                 filterManager.removeDevFilter(privKeyString);
                 hide();
             } else {
-                new Popup().warning(Res.get("shared.invalidKey")).onClose(this::blurAgain).show();
+                new Popup().warning(Res.get("shared.invalidKey")).show();
             }
         });
 

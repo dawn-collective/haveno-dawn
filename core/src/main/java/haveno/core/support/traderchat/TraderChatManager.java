@@ -30,6 +30,7 @@ import haveno.core.support.messages.ChatMessage;
 import haveno.core.support.messages.SupportMessage;
 import haveno.core.trade.Trade;
 import haveno.core.trade.TradeManager;
+import haveno.core.trade.protocol.TradePeer;
 import haveno.core.xmr.wallet.XmrWalletService;
 import haveno.network.p2p.AckMessageSourceType;
 import haveno.network.p2p.BootstrapListener;
@@ -42,9 +43,12 @@ import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
 import lombok.extern.slf4j.Slf4j;
 
+import static com.google.common.base.Preconditions.checkArgument;
+
 @Slf4j
 @Singleton
 public class TraderChatManager extends SupportManager {
+    public static final String TRADE_COMPLETED_ERROR = "Trade is already completed";
     private final PubKeyRingProvider pubKeyRingProvider;
 
 
@@ -86,6 +90,7 @@ public class TraderChatManager extends SupportManager {
     @Override
     public NodeAddress getPeerNodeAddress(ChatMessage message) {
         return tradeManager.getOpenTrade(message.getTradeId()).map(trade -> {
+            checkArgument(!trade.isArbitrator(), "Arbitrators cannot use trader chat");
             if (trade.getContract() != null) {
                 return trade.getContract().getPeersNodeAddress(pubKeyRingProvider.get());
             } else {
@@ -97,6 +102,7 @@ public class TraderChatManager extends SupportManager {
     @Override
     public PubKeyRing getPeerPubKeyRing(ChatMessage message) {
         return tradeManager.getOpenTrade(message.getTradeId()).map(trade -> {
+            checkArgument(!trade.isArbitrator(), "Arbitrators cannot use trader chat");
             if (trade.getContract() != null) {
                 return trade.getContract().getPeersPubKeyRing(pubKeyRingProvider.get());
             } else {
@@ -107,7 +113,7 @@ public class TraderChatManager extends SupportManager {
 
     @Override
     public List<ChatMessage> getAllChatMessages(String tradeId) {
-        return Optional.of(tradeManager.getTrade(tradeId)).map(Trade::getChatMessages)
+        return Optional.ofNullable(tradeManager.getTrade(tradeId)).map(Trade::getChatMessages)
                 .orElse(FXCollections.emptyObservableList());
     }
 
@@ -119,6 +125,7 @@ public class TraderChatManager extends SupportManager {
     @Override
     public void addAndPersistChatMessage(ChatMessage message) {
         tradeManager.getOpenTrade(message.getTradeId()).ifPresent(trade -> {
+            checkArgument(!trade.isArbitrator(), "Arbitrators cannot use trader chat");
             ObservableList<ChatMessage> chatMessages = trade.getChatMessages();
             if (chatMessages.stream().noneMatch(m -> m.getUid().equals(message.getUid()))) {
                 if (chatMessages.isEmpty()) {
@@ -170,7 +177,29 @@ public class TraderChatManager extends SupportManager {
                         message.getClass().getSimpleName(), message.getTradeId(), message.getUid());
                 super.onSupportMessage(decryptedMessageWithPubKey, message);
                 if (message instanceof ChatMessage) {
-                    handle((ChatMessage) message);
+                    ChatMessage chatMessage = (ChatMessage) message;
+                    Trade trade = tradeManager.getTrade(message.getTradeId());
+                    if (trade == null) return;
+                    if (trade.isArbitrator()) {
+                        log.warn("Discarding trader chat message for arbitrator. TradeId = {}, uid = {}", message.getTradeId(), message.getUid());
+                        mailboxMessageService.removeMailboxMsg(message);
+                        return;
+                    }
+                    TradePeer sender = trade.getVerifiedTradePeer(decryptedMessageWithPubKey);
+                    if (sender != trade.getTradePeer() || chatMessage.isSystemMessage()
+                            || chatMessage.isSenderIsTrader() != (sender == trade.getTaker())) {
+                        log.warn("Discarding trader chat message with invalid sender role. TradeId = {}, uid = {}", message.getTradeId(), message.getUid());
+                        mailboxMessageService.removeMailboxMsg(message);
+                        return;
+                    }
+                    if (trade.isCompleted()) {
+                        log.info("Rejecting trader chat message for completed trade. TradeId = {}, uid = {}", message.getTradeId(), message.getUid());
+                        mailboxMessageService.removeMailboxMsg(message);
+                        sendAckMessage(message, trade.getVerifiedTradePeer(decryptedMessageWithPubKey).getPubKeyRing(), false, TRADE_COMPLETED_ERROR);
+                        return;
+                    }
+                    chatMessage.setWasDisplayed(false);
+                    handle(chatMessage);
                 } else {
                     log.warn("Unsupported message at dispatchMessage. message={}", message);
                 }
@@ -181,6 +210,7 @@ public class TraderChatManager extends SupportManager {
     }
 
     public void addSystemMsg(Trade trade) {
+        checkArgument(!trade.isArbitrator(), "Arbitrators cannot use trader chat");
         // We need to use the trade date as otherwise our system msg would not be displayed first as the list is sorted
         // by date.
         ChatMessage chatMessage = new ChatMessage(

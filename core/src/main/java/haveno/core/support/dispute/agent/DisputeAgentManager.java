@@ -17,6 +17,8 @@
 
 package haveno.core.support.dispute.agent;
 
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import haveno.common.Timer;
 import haveno.common.UserThread;
 import haveno.common.app.DevEnv;
@@ -30,6 +32,7 @@ import haveno.network.p2p.BootstrapListener;
 import haveno.network.p2p.NodeAddress;
 import haveno.network.p2p.P2PService;
 import haveno.network.p2p.storage.HashMapChangedListener;
+import haveno.network.p2p.storage.P2PDataStorage;
 import haveno.network.p2p.storage.payload.ProtectedStorageEntry;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableMap;
@@ -76,6 +79,8 @@ public abstract class DisputeAgentManager<T extends DisputeAgent> {
     protected final ObservableMap<NodeAddress, T> observableMap = FXCollections.observableHashMap();
     protected List<T> persistedAcceptedDisputeAgents;
     protected Timer republishTimer, retryRepublishTimer;
+    private BootstrapListener bootstrapListener;
+    private final Cache<P2PDataStorage.ByteArray, Boolean> registrationSignatureCache = CacheBuilder.newBuilder().maximumSize(1000).build();
 
 
     ///////////////////////////////////////////////////////////////////////////////////////////
@@ -120,24 +125,30 @@ public abstract class DisputeAgentManager<T extends DisputeAgent> {
     ///////////////////////////////////////////////////////////////////////////////////////////
 
     public void onAllServicesInitialized() {
+        // domain services initialize off the user thread, which owns the observable map
+        UserThread.await(this::initOnUserThread);
+    }
+
+    private void initOnUserThread() {
+        // network callbacks arrive on connection threads, so update the observable map on the user thread
         disputeAgentService.addHashSetChangedListener(new HashMapChangedListener() {
             @Override
             public void onAdded(Collection<ProtectedStorageEntry> protectedStorageEntries) {
-                protectedStorageEntries.forEach(protectedStorageEntry -> {
+                UserThread.execute(() -> protectedStorageEntries.forEach(protectedStorageEntry -> {
                     if (isExpectedInstance(protectedStorageEntry)) {
                         updateMap();
                     }
-                });
+                }));
             }
 
             @Override
             public void onRemoved(Collection<ProtectedStorageEntry> protectedStorageEntries) {
-                protectedStorageEntries.forEach(protectedStorageEntry -> {
+                UserThread.execute(() -> protectedStorageEntries.forEach(protectedStorageEntry -> {
                     if (isExpectedInstance(protectedStorageEntry)) {
                         updateMap();
                         removeAcceptedDisputeAgentFromUser(protectedStorageEntry);
                     }
-                });
+                }));
             }
         });
 
@@ -146,23 +157,34 @@ public abstract class DisputeAgentManager<T extends DisputeAgent> {
 
         if (getRegisteredDisputeAgentFromUser() != null) {
             P2PService p2PService = disputeAgentService.getP2PService();
+            bootstrapListener = new BootstrapListener() {
+                @Override
+                public void onDataReceived() {
+                    UserThread.execute(() -> startRepublishDisputeAgent());
+                }
+
+                @Override
+                public void onUpdatedDataReceived() {
+                    // Preliminary data can arrive before peers know our address and accept broadcasts.
+                    // Republish after the updated-data handshake, even if both startup attempts were too early.
+                    if (p2PService.isBootstrapped()) UserThread.execute(() -> republish());
+                }
+            };
+            p2PService.addP2PServiceListener(bootstrapListener);
             if (p2PService.isBootstrapped())
                 startRepublishDisputeAgent();
-            else
-                p2PService.addP2PServiceListener(new BootstrapListener() {
-                    @Override
-                    public void onDataReceived() {
-                        startRepublishDisputeAgent();
-                    }
-                });
         }
 
-        filterManager.filterProperty().addListener((observable, oldValue, newValue) -> updateMap());
+        filterManager.filterProperty().addListener((observable, oldValue, newValue) -> UserThread.execute(this::updateMap));
 
         updateMap();
     }
 
     public void shutDown() {
+        if (bootstrapListener != null) {
+            disputeAgentService.getP2PService().removeP2PServiceListener(bootstrapListener);
+            bootstrapListener = null;
+        }
         stopRepublishTimer();
         stopRetryRepublishTimer();
     }
@@ -176,34 +198,43 @@ public abstract class DisputeAgentManager<T extends DisputeAgent> {
     }
 
     public void updateMap() {
-        Map<NodeAddress, T> map = disputeAgentService.getDisputeAgents();
+        Map<NodeAddress, T> verified = getVerifiedDisputeAgents();
         observableMap.clear();
-        Map<NodeAddress, T> filtered = map.values().stream()
+        observableMap.putAll(verified);
+        observableMap.values().forEach(this::addAcceptedDisputeAgentToUser);
+    }
+
+    // Registered dispute agents with a listed registration key and a valid signature, leaving the user's accepted list untouched.
+    public Map<NodeAddress, T> getVerifiedDisputeAgents() {
+        return disputeAgentService.getDisputeAgentSet().stream()
                 .filter(e -> {
                     String pubKeyAsHex = Utils.HEX.encode(e.getRegistrationPubKey());
                     boolean isInPublicKeyInList = isPublicKeyInList(pubKeyAsHex);
                     if (!isInPublicKeyInList) {
                         if (DevEnv.DEV_PRIVILEGE_PUB_KEY.equals(pubKeyAsHex))
-                            log.info("We got the DEV_PRIVILEGE_PUB_KEY in our list of publicKeys. RegistrationPubKey={}, nodeAddress={}",
+                            log.debug("We got the DEV_PRIVILEGE_PUB_KEY in our list of publicKeys. RegistrationPubKey={}, nodeAddress={}",
                                     Utilities.bytesAsHexString(e.getRegistrationPubKey()),
                                     e.getNodeAddress().getFullAddress());
                         else
-                            log.warn("We got an disputeAgent which is not in our list of publicKeys. RegistrationPubKey={}, nodeAddress={}",
+                            log.debug("We got an disputeAgent which is not in our list of publicKeys. RegistrationPubKey={}, nodeAddress={}",
                                     Utilities.bytesAsHexString(e.getRegistrationPubKey()),
                                     e.getNodeAddress().getFullAddress());
+                        return false;
                     }
-                    final boolean isSigValid = verifySignature(e.getPubKeyRing().getSignaturePubKey(),
-                            e.getRegistrationPubKey(),
-                            e.getRegistrationSignature());
-                    if (!isSigValid)
-                        log.warn("Sig check for disputeAgent failed. DisputeAgent={}", e.toString());
+                    // Cache only the signature result; registration trust and address bans are checked on every lookup.
+                    P2PDataStorage.ByteArray hash = P2PDataStorage.get32ByteHashAsByteArray(e);
+                    Boolean isSigValid = registrationSignatureCache.getIfPresent(hash);
+                    if (isSigValid == null) {
+                        isSigValid = verifySignature(e.getPubKeyRing().getSignaturePubKey(),
+                                e.getRegistrationPubKey(), e.getRegistrationSignature());
+                        registrationSignatureCache.put(hash, isSigValid);
+                        if (!isSigValid) log.warn("Sig check for disputeAgent failed. DisputeAgent={}", e.toString());
+                    }
 
-                    return isInPublicKeyInList && isSigValid;
+                    return isSigValid;
                 })
-                .collect(Collectors.toMap(DisputeAgent::getNodeAddress, Function.identity()));
-
-        observableMap.putAll(filtered);
-        observableMap.values().forEach(this::addAcceptedDisputeAgentToUser);
+                .collect(Collectors.toMap(DisputeAgent::getNodeAddress, Function.identity(),
+                        (a, b) -> a.getRegistrationDate() >= b.getRegistrationDate() ? a : b));
     }
 
 
@@ -214,7 +245,7 @@ public abstract class DisputeAgentManager<T extends DisputeAgent> {
         observableMap.put(disputeAgent.getNodeAddress(), disputeAgent);
         disputeAgentService.addDisputeAgent(disputeAgent,
                 () -> {
-                    log.info("DisputeAgent successfully saved in P2P network");
+                    log.info("DisputeAgent added to local P2P storage for broadcast");
                     resultHandler.handleResult();
 
                     if (observableMap.size() > 0)
@@ -310,7 +341,7 @@ public abstract class DisputeAgentManager<T extends DisputeAgent> {
             ECKey key = ECKey.fromPublicOnly(registrationPubKey);
             key.verifyMessage(keyToSignAsHex, signature);
             return true;
-        } catch (SignatureException e) {
+        } catch (SignatureException | RuntimeException e) {
             log.warn("verifySignature failed");
             return false;
         }

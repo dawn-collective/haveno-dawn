@@ -23,7 +23,6 @@ import haveno.common.handlers.ResultHandler;
 import haveno.common.taskrunner.TaskRunner;
 import haveno.core.offer.availability.DisputeAgentSelection;
 import haveno.core.support.dispute.arbitration.arbitrator.Arbitrator;
-import haveno.core.trade.HavenoUtils;
 import haveno.core.trade.Trade;
 import haveno.core.trade.messages.InitTradeRequest;
 import haveno.core.xmr.model.XmrAddressEntry;
@@ -47,15 +46,15 @@ public class MakerSendInitTradeRequestToArbitrator extends TradeTask {
         try {
             runInterceptHook();
 
-            // get least used arbitrator
-            Arbitrator leastUsedArbitrator = DisputeAgentSelection.getLeastUsedArbitrator(processModel.getTradeStatisticsManager(), processModel.getArbitratorManager());
-            if (leastUsedArbitrator == null) {
-                failed("Could not get least used arbitrator to send " + InitTradeRequest.class.getSimpleName() + " for offer " + trade.getId());
+            // get random arbitrator
+            Arbitrator arbitrator = DisputeAgentSelection.getRandomArbitrator(processModel.getArbitratorManager());
+            if (arbitrator == null) {
+                failed("Could not get random arbitrator to send " + InitTradeRequest.class.getSimpleName() + " for offer " + trade.getId());
                 return;
             }
 
-            // send request to least used arbitrators until success
-            sendInitTradeRequests(leastUsedArbitrator.getNodeAddress(), new HashSet<NodeAddress>(), () -> {
+            // send request to available arbitrators until success
+            sendInitTradeRequests(arbitrator.getNodeAddress(), new HashSet<NodeAddress>(), () -> {
                 trade.addInitProgressStep();
                 complete();
             }, (errorMessage) -> {
@@ -105,7 +104,7 @@ public class MakerSendInitTradeRequestToArbitrator extends TradeTask {
             return;
         }
 
-        Arbitrator altArbitrator = DisputeAgentSelection.getLeastUsedArbitrator(processModel.getTradeStatisticsManager(), processModel.getArbitratorManager(), excludedArbitrators);
+        Arbitrator altArbitrator = DisputeAgentSelection.getRandomArbitrator(processModel.getArbitratorManager(), excludedArbitrators);
         if (altArbitrator == null) {
             errorMessageHandler.handleErrorMessage("Cannot take offer because no arbitrators are available");
             return;
@@ -144,6 +143,7 @@ public class MakerSendInitTradeRequestToArbitrator extends TradeTask {
                 takerRequest.getUid(),
                 Version.getP2PMessageVersion(),
                 null,
+                null,
                 trade.getTakeOfferDate().getTime(), // maker's date is used as shared timestamp
                 trade.getMaker().getNodeAddress(),
                 trade.getTaker().getNodeAddress(),
@@ -161,7 +161,7 @@ public class MakerSendInitTradeRequestToArbitrator extends TradeTask {
                 arbitrator.getPubKeyRing(),
                 arbitratorRequest,
                 listener,
-                HavenoUtils.ARBITRATOR_ACK_TIMEOUT_SECONDS
+                DisputeAgentSelection.getAckTimeoutSeconds(processModel.getArbitratorManager())
         );
     }
 }

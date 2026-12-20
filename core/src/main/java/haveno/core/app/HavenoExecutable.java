@@ -37,6 +37,7 @@ package haveno.core.app;
 import com.google.inject.Guice;
 import com.google.inject.Injector;
 
+import haveno.common.app.DawnConfig;
 import haveno.common.ThreadUtils;
 import haveno.common.UserThread;
 import haveno.common.app.AppModule;
@@ -62,6 +63,7 @@ import haveno.core.setup.CoreSetup;
 import haveno.core.support.dispute.arbitration.arbitrator.ArbitratorManager;
 import haveno.core.trade.TradeManager;
 import haveno.core.trade.statistics.TradeStatisticsManager;
+import haveno.core.xmr.setup.MoneroWalletRpcManager;
 import haveno.core.xmr.setup.WalletsSetup;
 import haveno.core.xmr.wallet.BtcWalletService;
 import haveno.core.xmr.wallet.XmrWalletService;
@@ -71,7 +73,9 @@ import lombok.extern.slf4j.Slf4j;
 
 import javax.annotation.Nullable;
 import java.io.Console;
+import java.io.File;
 import java.util.HashSet;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -84,7 +88,7 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
 
     // TODO: regular expression is used to parse application name for the flatpak manifest, a more stable approach would be nice
     // Don't edit the next line unless you're only editing in between the quotes.
-    public static final String DEFAULT_APP_NAME = "Haveno-dawn";
+    public static final String DEFAULT_APP_NAME = DawnConfig.APP_NAME;
 
     public static final int EXIT_SUCCESS = 0;
     public static final int EXIT_FAILURE = 1;
@@ -100,10 +104,17 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
     protected AppModule module;
     protected Config config;
     @Getter
-    protected boolean isShutDownStarted;
+    protected volatile boolean isShutDownStarted;
+    private final Object shutdownLock = new Object();
+    private final List<ResultHandler> shutdownResultHandlers = new ArrayList<>();
+    private boolean isShutdownComplete;
+    private boolean systemExitRequested;
     private boolean isReadOnly;
     private Thread keepRunningThread;
+    private final Object keepRunningLock = new Object();
     private AtomicInteger keepRunningResult = new AtomicInteger(EXIT_SUCCESS);
+    private final CompletableFuture<Void> loginCompleted = new CompletableFuture<>();
+    protected volatile boolean isStartupFailed;
     private Runnable shutdownCompletedHandler;
 
     public HavenoExecutable(String fullName, String scriptName, String appName, String version) {
@@ -167,6 +178,7 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
     protected void onApplicationLaunched() {
         configUserThread();
         CommonSetup.printSystemLoadPeriodically(10);
+        CommonSetup.warnOnHighMemoryUsagePeriodically(10);
         // As the handler method might be overwritten by subclasses and they use the application as handler
         // we need to setup the handler after the application is created.
         CommonSetup.setupUncaughtExceptionHandler(this);
@@ -185,27 +197,89 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
         accountService.addListener(new AccountServiceListener() {
             @Override public void onAccountDeleted(Runnable onShutdown) { shutDownNoPersist(onShutdown, true); }
             @Override public void onAccountRestored(Runnable onShutdown) { shutDownNoPersist(onShutdown, true); }
+            @Override public void onWalletRestored(Runnable onShutdown) { restart(onShutdown); }
         });
 
+        // check for existing wallet processes off the user thread before login can start services or validate a seed
+        checkForRunningWalletProcessesAsync(this::login);
+    }
+
+    protected void checkForRunningWalletProcesses() {
+        MoneroWalletRpcManager.checkForRunningProcesses(new File(XmrWalletService.getMoneroWalletRpcPath()), config.walletDir);
+    }
+
+    // check off the user thread, then continue on it unless the check failed or a shutdown or restart intervened
+    private void checkForRunningWalletProcessesAsync(Runnable onPassed) {
+        new Thread(() -> {
+            Throwable failure = null;
+            try {
+                checkForRunningWalletProcesses();
+            } catch (Throwable e) {
+                failure = e;
+            }
+            Throwable checkFailure = failure;
+            UserThread.execute(() -> {
+                if (isShutDownStarted || keepRunningResult.get() == EXIT_RESTART) return;
+                if (checkFailure != null) {
+                    onStartupFailed(checkFailure);
+                    return;
+                }
+                try {
+                    onPassed.run();
+                } catch (RuntimeException e) {
+                    onStartupFailed(e); // e.g. a service failed to construct
+                }
+            });
+        }, "Wallet-process-check").start();
+    }
+
+    private void login() {
         // Attempt to login, subclasses should implement interactive login and or rpc login.
-        CompletableFuture<Boolean> loginFuture = loginAccount();
+        CompletableFuture<Boolean> loginFuture;
+        try {
+            loginFuture = loginAccount();
+        } catch (RuntimeException e) {
+            loginCompleted.complete(null);
+            onStartupFailed(e); // e.g. the api port is in use
+            return;
+        }
         loginFuture.whenComplete((result, throwable) -> {
+            loginCompleted.complete(null);
+            if (isShutDownStarted || keepRunningResult.get() == EXIT_RESTART) return;
             if (throwable != null) {
                 log.error("Error logging in to account", throwable);
+                isStartupFailed = true;
                 shutDownNoPersist(null, false);
                 return;
             }
             try {
                 if (!isReadOnly && loginFuture.get()) {
-                    readAllPersisted(this::startApplication);
+                    // another instance may have started during a long login, so check again before reading data and starting services
+                    checkForRunningWalletProcessesAsync(() -> readAllPersisted(this::startApplicationUnlessRestarting));
                 } else {
                     log.warn("Running application in readonly mode");
-                    startApplication();
+                    startApplicationUnlessRestarting();
                 }
             } catch (InterruptedException | ExecutionException e) {
                 log.error("An error occurred: {}\n", e.getMessage(), e);
+            } catch (RuntimeException e) {
+                onStartupFailed(e); // the future would swallow it
             }
         });
+    }
+
+    // startup failed, so shut down without persisting; subclasses may show the failure first
+    protected void onStartupFailed(Throwable e) {
+        isStartupFailed = true;
+        log.error("Error starting application", e);
+        shutDownNoPersist(null, false);
+    }
+
+    // a restore or delete during login requests a restart, so the application must not start against the changed data dir
+    private void startApplicationUnlessRestarting() {
+        if (isShutDownStarted) log.info("Shutdown requested during startup, not starting the application");
+        else if (keepRunningResult.get() == EXIT_RESTART) log.info("Restart requested during login, not starting the application");
+        else startApplication();
     }
 
     /**
@@ -218,14 +292,21 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
     protected void shutDownNoPersist(Runnable onShutdown, boolean restart) {
         this.isReadOnly = true;
         if (restart) {
-            shutdownCompletedHandler = onShutdown;
-            keepRunningResult.set(EXIT_RESTART);
-            keepRunningThread.interrupt();
+            restart(onShutdown);
         } else {
             gracefulShutDown(() -> {
                 log.info("Shutdown without persisting");
                 if (onShutdown != null) onShutdown.run();
             });
+        }
+    }
+
+    private void restart(Runnable onShutdown) {
+        if (isShutDownStarted) return; // an exit already in progress takes precedence over restarting
+        shutdownCompletedHandler = onShutdown;
+        synchronized (keepRunningLock) {
+            keepRunningResult.set(EXIT_RESTART);
+            if (keepRunningThread != null) keepRunningThread.interrupt(); // else keepRunning() returns the pending restart
         }
     }
 
@@ -244,6 +325,8 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
             } catch (IncorrectPasswordException ipe) {
                 log.info("Account password protected, password required");
                 result.complete(false);
+            } catch (IllegalStateException e) {
+                result.completeExceptionally(e);
             }
         } else if (!config.passwordRequired) {
             log.info("Creating Haveno account with null password");
@@ -290,7 +373,10 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
         hosts.forEach(host -> {
             host.readPersisted(() -> {
                 if (remaining.decrementAndGet() == 0) {
-                    UserThread.execute(completeHandler);
+                    UserThread.execute(() -> {
+                        accountService.onPersistedDataRead();
+                        completeHandler.run();
+                    });
                 }
             });
         });
@@ -328,34 +414,54 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
     // This might need to be overwritten in case the application is not using all modules
     @Override
     public void gracefulShutDown(ResultHandler onShutdown, boolean systemExit) {
+        if (systemExit) CommonSetup.startShutdownWatchdog();
+        CompletableFuture<Void> accountOperation = accountService == null ? CompletableFuture.completedFuture(null)
+                : accountService.onShutDownStarted();
         log.info("Starting graceful shut down of {}", getClass().getSimpleName());
 
-        // ignore if shut down started
-        if (isShutDownStarted) {
-            log.info("Ignoring call to gracefulShutDown, already started");
-            return;
-        }
-        isShutDownStarted = true;
-
+        // consume shutdownCompletedHandler so it runs once even when repeated requests join
         ResultHandler resultHandler;
-        if (shutdownCompletedHandler != null) {
-            resultHandler = () -> {
-                shutdownCompletedHandler.run();
+        boolean exitCompletedShutdown;
+        synchronized (shutdownLock) {
+            systemExitRequested |= systemExit;
+            exitCompletedShutdown = isShutdownComplete && systemExit; // a completed shutdown cannot exit anymore
+            Runnable completedHandler = shutdownCompletedHandler;
+            shutdownCompletedHandler = null;
+            resultHandler = completedHandler == null ? onShutdown : () -> {
+                completedHandler.run();
                 onShutdown.handleResult();
             };
-        } else {
-            resultHandler = onShutdown;
         }
 
+        // repeated requests join the shutdown in progress and get notified on completion
+        if (!beginGracefulShutDown(resultHandler)) {
+            if (exitCompletedShutdown) CommonSetup.exitAfter(exitStatus(EXIT_SUCCESS), 100, TimeUnit.MILLISECONDS);
+            return;
+        }
+
+        if (accountOperation.isDone()) {
+            shutDownServices();
+        } else {
+            // keep wallets running until the account operation finishes, without blocking the user thread
+            log.info("Waiting for account operation before shutting down services");
+            accountOperation.thenRunAsync(this::shutDownServices).exceptionally(error -> {
+                log.error("Failed to shut down services after account operation", error);
+                return null;
+            });
+        }
+    }
+
+    private void shutDownServices() {
         if (injector == null) {
             log.info("Shut down called before injector was created");
-            resultHandler.handleResult();
-            System.exit(EXIT_SUCCESS);
+            completeShutdown(EXIT_SUCCESS);
+            return;
         }
 
         try {
 
             // notify trade protocols and wallets to prepare for shut down before shutting down
+            injector.getInstance(CoreAccountService.class).onShutDownStarted();
             Set<Runnable> tasks = new HashSet<Runnable>();
             tasks.add(() -> injector.getInstance(TradeManager.class).onShutDownStarted());
             tasks.add(() -> injector.getInstance(XmrWalletService.class).onShutDownStarted());
@@ -373,50 +479,133 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
 
             // shut down open offer manager
             log.info("Shutting down OpenOfferManager");
-            injector.getInstance(OpenOfferManager.class).shutDown(() -> {
-
-                // listen for shut down of wallets setup
-                injector.getInstance(WalletsSetup.class).shutDownComplete.addListener((ov, o, n) -> {
-
-                    // shut down p2p service
-                    log.info("Shutting down P2P service");
-                    injector.getInstance(P2PService.class).shutDown(() -> {
-
-                        // done shutting down
-                        log.info("Graceful shutdown completed. Exiting now.");
-                        module.close(injector);
-                        completeShutdown(resultHandler, EXIT_SUCCESS, systemExit);
-                    });
-                });
-
-                // shut down trade and wallet services
-                log.info("Shutting down trade and wallet services");
-                injector.getInstance(OfferBookService.class).shutDown();
-                injector.getInstance(TradeManager.class).shutDown();
-                injector.getInstance(BtcWalletService.class).shutDown();
-                injector.getInstance(XmrWalletService.class).shutDown();
-                injector.getInstance(XmrConnectionService.class).shutDown();
-                injector.getInstance(WalletsSetup.class).shutDown();
-            });
+            injector.getInstance(OpenOfferManager.class).shutDown(this::shutDownWalletsAndP2P);
         } catch (Throwable t) {
             log.error("App shutdown failed with exception: {}\n", t.getMessage(), t);
-            completeShutdown(resultHandler, EXIT_FAILURE, systemExit);
+            completeShutdown(EXIT_FAILURE);
         }
     }
 
-    private void completeShutdown(ResultHandler resultHandler, int exitCode, boolean systemExit) {
+    private void shutDownWalletsAndP2P() {
+        log.info("Shutting down trade and wallet services");
+        runShutDownTask("OfferBookService", () -> injector.getInstance(OfferBookService.class).shutDown());
+        runShutDownTask("TradeManager", () -> injector.getInstance(TradeManager.class).shutDown());
+        runShutDownTask("BtcWalletService", () -> injector.getInstance(BtcWalletService.class).shutDown());
+        runShutDownTask("XmrWalletService", () -> injector.getInstance(XmrWalletService.class).shutDown());
+        runShutDownTask("XmrConnectionService", () -> injector.getInstance(XmrConnectionService.class).shutDown());
+        // wallets setup waits for termination before returning, so continue even if its cleanup fails
+        runShutDownTask("WalletsSetup", () -> injector.getInstance(WalletsSetup.class).shutDown());
+
+        log.info("Shutting down P2P service");
+        try {
+            injector.getInstance(P2PService.class).shutDown(() -> {
+                log.info("Graceful shutdown completed. Exiting now.");
+                int exitCode = EXIT_SUCCESS;
+                try {
+                    module.close(injector);
+                } catch (Throwable t) {
+                    log.error("Failed to close application module", t);
+                    exitCode = EXIT_FAILURE;
+                }
+                completeShutdown(exitCode);
+            });
+        } catch (Throwable t) {
+            log.error("Failed to shut down P2P service", t);
+            completeShutdown(EXIT_FAILURE);
+        }
+    }
+
+    private void runShutDownTask(String service, Runnable task) {
+        try {
+            task.run();
+        } catch (Throwable t) {
+            log.error("Failed to shut down {}", service, t);
+        }
+    }
+
+    // Registers the caller's handler and returns whether the caller must run the shutdown routine.
+    protected boolean beginGracefulShutDown(ResultHandler resultHandler) {
+        synchronized (shutdownLock) {
+            if (!isShutdownComplete) {
+                shutdownResultHandlers.add(resultHandler);
+                if (isShutDownStarted) {
+                    log.info("Joining graceful shutdown already in progress");
+                    return false;
+                }
+
+                isShutDownStarted = true;
+                return true;
+            }
+        }
+
+        notifyShutdownResultHandler(resultHandler);
+        return false;
+    }
+
+    protected void notifyGracefulShutDownComplete() {
+        List<ResultHandler> resultHandlers;
+        synchronized (shutdownLock) {
+            if (isShutdownComplete) {
+                return;
+            }
+
+            // stop wallet processes which outlived their services, else they lock the wallet files after an exit or restart
+            try {
+                XmrWalletService.stopRemainingWalletRpcInstances();
+            } catch (Throwable t) {
+                log.error("Failed to stop remaining wallet processes", t);
+            }
+
+            isShutdownComplete = true;
+            resultHandlers = List.copyOf(shutdownResultHandlers);
+            shutdownResultHandlers.clear();
+        }
+
+        resultHandlers.forEach(this::notifyShutdownResultHandler);
+    }
+
+    private void notifyShutdownResultHandler(ResultHandler resultHandler) {
+        try {
+            resultHandler.handleResult();
+        } catch (Throwable t) {
+            log.error("Shutdown completion handler failed", t);
+        }
+    }
+
+    // Used by subclasses with their own shutdown routine to notify handlers and schedule the exit.
+    protected void completeShutDown(int status, long delay, TimeUnit timeUnit) {
+        try {
+            notifyGracefulShutDownComplete();
+        } finally {
+            CommonSetup.exitAfter(exitStatus(status), delay, timeUnit);
+        }
+    }
+
+    private void completeShutdown(int exitCode) {
         if (!isReadOnly) {
             // If user tried to downgrade we do not write the persistable data to avoid data corruption
             PersistenceManager.flushAllDataToDiskAtShutdown(() -> {
                 log.info("Graceful shutdown flushed persistence. Exiting now.");
-                resultHandler.handleResult();
-                if (systemExit)
-                    UserThread.runAfter(() -> System.exit(exitCode), 1);
+                notifyGracefulShutDownComplete();
+                if (isSystemExitRequested())
+                    CommonSetup.exitAfter(exitStatus(exitCode), 100, TimeUnit.MILLISECONDS);
             });
         } else {
-            resultHandler.handleResult();
-            if (systemExit)
-                UserThread.runAfter(() -> System.exit(exitCode), 1);
+            notifyGracefulShutDownComplete();
+            if (isSystemExitRequested())
+                CommonSetup.exitAfter(exitStatus(exitCode), 100, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    // a refused or failed startup exits with a failure status even after a clean shutdown, so a supervisor can retry it
+    private int exitStatus(int status) {
+        return isStartupFailed ? EXIT_FAILURE : status;
+    }
+
+    // read after notifying completion so exit requests which joined the shutdown are honored
+    private boolean isSystemExitRequested() {
+        synchronized (shutdownLock) {
+            return systemExitRequested;
         }
     }
 
@@ -438,8 +627,13 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
      * @return EXIT_SUCCESS to initiate a shutdown, EXIT_RESTART to initiate an in process restart.
      */
     protected int keepRunning() {
-        keepRunningThread = new Thread(() -> {
+        Thread thread = new Thread(() -> {
             ConsoleInput reader = new ConsoleInput(Integer.MAX_VALUE, Integer.MAX_VALUE, TimeUnit.MILLISECONDS);
+            try {
+                loginCompleted.get(); // an interactive login reads the console until then
+            } catch (InterruptedException | ExecutionException e) {
+                return;
+            }
             while (true) {
                 Console console = System.console();
                 try {
@@ -465,7 +659,11 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
             }
         });
 
-        keepRunningThread.start();
+        synchronized (keepRunningLock) {
+            if (keepRunningResult.get() == EXIT_RESTART) return EXIT_RESTART; // requested before the thread existed, e.g. by a restore before login
+            keepRunningThread = thread;
+            keepRunningThread.start();
+        }
         try {
             keepRunningThread.join();
         } catch (InterruptedException ie) {

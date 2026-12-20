@@ -28,6 +28,7 @@ import haveno.core.locale.Res;
 import haveno.core.offer.Offer;
 import haveno.core.payment.payload.PaymentAccountPayload;
 import haveno.core.support.dispute.arbitration.ArbitrationManager;
+import haveno.core.trade.ClosedTradableFormatter;
 import haveno.core.trade.Contract;
 import haveno.core.trade.HavenoUtils;
 import haveno.core.trade.Trade;
@@ -52,9 +53,6 @@ import static haveno.desktop.util.FormBuilder.addSeparator;
 import static haveno.desktop.util.FormBuilder.addTitledGroupBg;
 import haveno.desktop.util.Layout;
 import haveno.network.p2p.NodeAddress;
-import javafx.beans.property.IntegerProperty;
-import javafx.beans.property.SimpleIntegerProperty;
-import javafx.beans.value.ChangeListener;
 import javafx.scene.Scene;
 import javafx.scene.control.Button;
 import javafx.scene.control.Label;
@@ -73,17 +71,18 @@ import javafx.stage.Window;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Date;
+
 public class TradeDetailsWindow extends Overlay<TradeDetailsWindow> {
     protected static final Logger log = LoggerFactory.getLogger(TradeDetailsWindow.class);
 
     private final CoinFormatter formatter;
+    private final ClosedTradableFormatter closedTradableFormatter;
     private final ArbitrationManager arbitrationManager;
     private final TradeManager tradeManager;
     private final BtcWalletService btcWalletService;
     private final AccountAgeWitnessService accountAgeWitnessService;
     private Trade trade;
-    private ChangeListener<Number> changeListener;
-    private TextArea textArea;
     private String buyersAccountAge;
     private String sellersAccountAge;
 
@@ -94,11 +93,13 @@ public class TradeDetailsWindow extends Overlay<TradeDetailsWindow> {
 
     @Inject
     public TradeDetailsWindow(@Named(FormattingUtils.BTC_FORMATTER_KEY) CoinFormatter formatter,
+                              ClosedTradableFormatter closedTradableFormatter,
                               ArbitrationManager arbitrationManager,
                               TradeManager tradeManager,
                               BtcWalletService btcWalletService,
                               AccountAgeWitnessService accountAgeWitnessService) {
         this.formatter = formatter;
+        this.closedTradableFormatter = closedTradableFormatter;
         this.arbitrationManager = arbitrationManager;
         this.tradeManager = tradeManager;
         this.btcWalletService = btcWalletService;
@@ -122,12 +123,6 @@ public class TradeDetailsWindow extends Overlay<TradeDetailsWindow> {
     ///////////////////////////////////////////////////////////////////////////////////////////
 
     @Override
-    protected void cleanup() {
-        if (textArea != null)
-            textArea.scrollTopProperty().removeListener(changeListener);
-    }
-
-    @Override
     protected void createGridPane() {
         super.createGridPane();
         gridPane.getStyleClass().add("grid-pane");
@@ -137,7 +132,7 @@ public class TradeDetailsWindow extends Overlay<TradeDetailsWindow> {
         Offer offer = trade.getOffer();
         Contract contract = trade.getContract();
 
-        int rows = 9;
+        int rows = 11;
         addTitledGroupBg(gridPane, ++rowIndex, rows, Res.get("tradeDetailsWindow.headline"));
 
         boolean myOffer = tradeManager.isMyOffer(offer);
@@ -168,12 +163,20 @@ public class TradeDetailsWindow extends Overlay<TradeDetailsWindow> {
         addSeparator(gridPane, ++rowIndex);
         addConfirmationLabelTextField(gridPane, ++rowIndex, Res.get("shared.tradePrice"),
                 FormattingUtils.formatPrice(trade.getPrice()));
+        addSeparator(gridPane, ++rowIndex);
+        addConfirmationLabelTextField(gridPane, ++rowIndex, Res.get("shared.deviation"),
+                closedTradableFormatter.getPriceDeviationAsString(trade));
         String paymentMethodText = Res.get(offer.getPaymentMethod().getId());
         addSeparator(gridPane, ++rowIndex);
         addConfirmationLabelTextField(gridPane, ++rowIndex, Res.get("shared.paymentMethod"), paymentMethodText);
 
         // second group
         rows = 5;
+
+        if (trade.getPaymentSentDate() != 0)
+            rows++;
+        if (trade.getPaymentReceivedDate() != 0)
+            rows++;
 
         if (offer.getCombinedExtraInfo() != null && !offer.getCombinedExtraInfo().isEmpty())
             rows++;
@@ -213,6 +216,16 @@ public class TradeDetailsWindow extends Overlay<TradeDetailsWindow> {
         addSeparator(gridPane, ++rowIndex);
         addConfirmationLabelTextField(gridPane, ++rowIndex, Res.get("tradeDetailsWindow.tradeDate"),
                 DisplayUtils.formatDateTime(trade.getDate()));
+        if (trade.getPaymentSentDate() != 0) {
+            addSeparator(gridPane, ++rowIndex);
+            addConfirmationLabelTextField(gridPane, ++rowIndex, Res.get("tradeDetailsWindow.paymentSentDate"),
+                    DisplayUtils.formatDateTime(new Date(trade.getPaymentSentDate())));
+        }
+        if (trade.getPaymentReceivedDate() != 0) {
+            addSeparator(gridPane, ++rowIndex);
+            addConfirmationLabelTextField(gridPane, ++rowIndex, Res.get("tradeDetailsWindow.paymentReceivedDate"),
+                    DisplayUtils.formatDateTime(new Date(trade.getPaymentReceivedDate())));
+        }
         String securityDeposit = Res.getWithColAndCap("shared.buyer") +
                 " " +
                 HavenoUtils.formatXmr(trade.getBuyerSecurityDepositBeforeMiningFee(), true) +
@@ -250,7 +263,7 @@ public class TradeDetailsWindow extends Overlay<TradeDetailsWindow> {
             buyersAccountAge = getAccountWitnessDescription(accountAgeWitnessService, offer.getPaymentMethod(), buyerPaymentAccountPayload, contract.getBuyerPubKeyRing());
             sellersAccountAge = getAccountWitnessDescription(accountAgeWitnessService, offer.getPaymentMethod(), sellerPaymentAccountPayload, contract.getSellerPubKeyRing());
             if (buyerPaymentAccountPayload != null) {
-                String paymentDetails = buyerPaymentAccountPayload.getPaymentDetails();
+                String paymentDetails = buyerPaymentAccountPayload.getPaymentDetails(offer.getCounterCurrencyCode());
                 String postFix = " / " + buyersAccountAge;
                 addSeparator(gridPane, ++rowIndex);
                 addConfirmationLabelTextField(gridPane, ++rowIndex,
@@ -258,7 +271,7 @@ public class TradeDetailsWindow extends Overlay<TradeDetailsWindow> {
                         paymentDetails + postFix).second.setTooltip(new Tooltip(paymentDetails + postFix));
             }
             if (sellerPaymentAccountPayload != null) {
-                String paymentDetails = sellerPaymentAccountPayload.getPaymentDetails();
+                String paymentDetails = sellerPaymentAccountPayload.getPaymentDetails(offer.getCounterCurrencyCode());
                 String postFix = " / " + sellersAccountAge;
                 addSeparator(gridPane, ++rowIndex);
                 addConfirmationLabelTextField(gridPane, ++rowIndex,
@@ -293,20 +306,12 @@ public class TradeDetailsWindow extends Overlay<TradeDetailsWindow> {
 
         if (trade.hasFailed()) {
             addSeparator(gridPane, ++rowIndex);
-            textArea = addConfirmationLabelTextArea(gridPane, ++rowIndex, Res.get("shared.errorMessage"), "", 0).second;
+            TextArea textArea = addConfirmationLabelTextArea(gridPane, ++rowIndex, Res.get("shared.errorMessage"), "", 0).second;
             textArea.setText(trade.getErrorMessage());
+            textArea.setMaxHeight(Layout.DETAILS_WINDOW_EXTRA_INFO_MAX_HEIGHT);
             textArea.setEditable(false);
             //TODO paint red
-
-            IntegerProperty count = new SimpleIntegerProperty(20);
-            int rowHeight = 10;
-            textArea.prefHeightProperty().bindBidirectional(count);
-            changeListener = (ov, old, newVal) -> {
-                if (newVal.intValue() > rowHeight)
-                    count.setValue(count.get() + newVal.intValue() + 10);
-            };
-            textArea.scrollTopProperty().addListener(changeListener);
-            textArea.setScrollTop(30);
+            GUIUtil.adjustHeightAutomatically(textArea, Layout.DETAILS_WINDOW_EXTRA_INFO_MAX_HEIGHT);
 
             addSeparator(gridPane, ++rowIndex);
             addConfirmationLabelTextField(gridPane, ++rowIndex, Res.get("tradeDetailsWindow.tradePhase"), trade.getPhase().name());

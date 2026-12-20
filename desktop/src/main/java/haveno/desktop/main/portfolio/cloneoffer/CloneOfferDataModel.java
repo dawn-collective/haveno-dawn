@@ -32,7 +32,6 @@ import haveno.core.offer.OpenOfferManager;
 import haveno.core.payment.PaymentAccount;
 import haveno.core.proto.persistable.CorePersistenceProtoResolver;
 import haveno.core.provider.price.PriceFeedService;
-import haveno.core.trade.statistics.TradeStatisticsManager;
 import haveno.core.user.Preferences;
 import haveno.core.user.User;
 import haveno.core.util.FormattingUtils;
@@ -68,7 +67,6 @@ class CloneOfferDataModel extends MutableOfferDataModel {
                         AccountAgeWitnessService accountAgeWitnessService,
                         @Named(FormattingUtils.BTC_FORMATTER_KEY) CoinFormatter xmrFormatter,
                         CorePersistenceProtoResolver corePersistenceProtoResolver,
-                        TradeStatisticsManager tradeStatisticsManager,
                         Navigation navigation) {
 
         super(createOfferService,
@@ -81,7 +79,6 @@ class CloneOfferDataModel extends MutableOfferDataModel {
                 priceFeedService,
                 accountAgeWitnessService,
                 xmrFormatter,
-                tradeStatisticsManager,
                 navigation);
         this.corePersistenceProtoResolver = corePersistenceProtoResolver;
     }
@@ -163,12 +160,12 @@ class CloneOfferDataModel extends MutableOfferDataModel {
         }
         setPrivateOffer(offer.isPrivateOffer());
         setBuyerAsTakerWithoutDeposit(offer.hasBuyerAsTakerWithoutDeposit());
-        setSecurityDepositPct(getSecurityAsPercent(offer));
+        setSecurityDepositPct(offer.getSellerSecurityDepositPct());
         setExtraInfo(offer.getOfferExtraInfo());
     }
 
     public void onCloneOffer(ResultHandler resultHandler, ErrorMessageHandler errorMessageHandler) {
-        Offer clonedOffer = createClonedOffer();
+        Offer clonedOffer = createAndGetOffer();
         openOfferManager.placeOffer(clonedOffer,
                 false,
                 triggerPrice,
@@ -179,7 +176,8 @@ class CloneOfferDataModel extends MutableOfferDataModel {
                 errorMessageHandler);
     }
 
-    private Offer createClonedOffer() {
+    @Override
+    protected Offer createAndGetOffer() {
         return createOfferService.createClonedOffer(sourceOpenOffer.getOffer(),
                 tradeCurrencyCode.get(),
                 useMarketBasedPrice.get() ? null : price.get(),
@@ -190,7 +188,7 @@ class CloneOfferDataModel extends MutableOfferDataModel {
     }
 
     public boolean hasConflictingClone() {
-        Offer clonedOffer = createClonedOffer();
+        Offer clonedOffer = createAndGetOffer();
         return openOfferManager.hasConflictingClone(clonedOffer, sourceOpenOffer);
     }
 }

@@ -38,9 +38,7 @@ import com.google.inject.Inject;
 import de.jensd.fx.glyphs.materialdesignicons.MaterialDesignIcon;
 import de.jensd.fx.glyphs.materialdesignicons.MaterialDesignIconView;
 import haveno.common.UserThread;
-import haveno.common.util.MathUtils;
 import haveno.core.locale.CurrencyUtil;
-import haveno.core.locale.GlobalSettings;
 import haveno.core.locale.Res;
 import haveno.core.locale.TradeCurrency;
 import haveno.core.provider.price.MarketPrice;
@@ -61,6 +59,9 @@ import haveno.desktop.main.overlays.popups.Popup;
 import haveno.desktop.main.overlays.windows.TxWithdrawWindow;
 import haveno.desktop.main.overlays.windows.WalletPasswordWindow;
 import haveno.desktop.main.overlays.windows.WithdrawConfirmationWindow;
+import haveno.desktop.main.presentation.MarketPricePresentation;
+import haveno.desktop.util.DisplayUtils;
+import static haveno.desktop.util.FormBuilder.setButtonBusyContent;
 import haveno.desktop.util.GUIUtil;
 import javafx.application.Platform;
 import javafx.beans.binding.Bindings;
@@ -70,6 +71,10 @@ import javafx.geometry.Pos;
 import javafx.scene.Cursor;
 import javafx.scene.control.Button;
 import javafx.scene.control.Label;
+import javafx.scene.control.TextFormatter;
+import javafx.scene.input.InputMethodEvent;
+import javafx.scene.input.KeyCode;
+import javafx.scene.input.KeyEvent;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
@@ -81,10 +86,9 @@ import monero.wallet.model.MoneroTxConfig;
 import monero.wallet.model.MoneroTxWallet;
 
 import java.math.BigInteger;
-import java.text.DecimalFormat;
-import java.text.NumberFormat;
-import java.util.Arrays;
-import java.util.Locale;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.stream.Collectors;
 
 @FxmlView
 public class WithdrawalView extends ActivatableView<StackPane, Void> {
@@ -94,11 +98,11 @@ public class WithdrawalView extends ActivatableView<StackPane, Void> {
     private static final double NOMINAL_CARD_HEIGHT = 490; // anchor against this fixed height so errors grow the card downward without shifting it
 
     private BusyAnimation spinningWheel;
-    private VBox card;
+    private VBox form;
 
     private Label balanceAmountLabel, balanceFiatLabel, amountFeedbackLabel, addressErrorLabel, currencyToggle;
-    private InputTextField addressField, amountField;
-    private HavenoTextArea noteArea;
+    private HavenoTextArea addressField, noteArea;
+    private InputTextField amountField;
     private MaterialDesignIconView addressCheck;
     private Button sendButton;
     private boolean amountInFiat = false;
@@ -107,16 +111,15 @@ public class WithdrawalView extends ActivatableView<StackPane, Void> {
     private final WalletPasswordWindow walletPasswordWindow;
     private final Preferences preferences;
     private final PriceFeedService priceFeedService;
-    private final DecimalFormat fiatFormat;
-    private final DecimalFormat plainFiatFormat;
+    private final MarketPricePresentation marketPricePresentation;
 
     private XmrBalanceListener balanceListener;
-    private ChangeListener<Number> priceChangeListener;
+    private ChangeListener<MarketPrice> priceChangeListener;
     private ChangeListener<String> addressListener, amountListener;
     private ChangeListener<Boolean> addressFocusListener, amountFocusListener;
-    private BigInteger amount = BigInteger.ZERO;
     private boolean sendMax = false;
     private boolean sending = false;
+    private boolean composing = false;
     private boolean amountErrorFlagged = false;
 
     ///////////////////////////////////////////////////////////////////////////////////////////
@@ -127,19 +130,13 @@ public class WithdrawalView extends ActivatableView<StackPane, Void> {
     private WithdrawalView(XmrWalletService xmrWalletService,
                            WalletPasswordWindow walletPasswordWindow,
                            Preferences preferences,
-                           PriceFeedService priceFeedService) {
+                           PriceFeedService priceFeedService,
+                           MarketPricePresentation marketPricePresentation) {
         this.xmrWalletService = xmrWalletService;
         this.walletPasswordWindow = walletPasswordWindow;
         this.preferences = preferences;
         this.priceFeedService = priceFeedService;
-
-        fiatFormat = (DecimalFormat) NumberFormat.getNumberInstance(GlobalSettings.getLocale());
-        fiatFormat.setMinimumFractionDigits(2);
-        fiatFormat.setMaximumFractionDigits(2);
-
-        plainFiatFormat = (DecimalFormat) NumberFormat.getNumberInstance(Locale.US);
-        plainFiatFormat.setGroupingUsed(false);
-        plainFiatFormat.setMinimumFractionDigits(2);
+        this.marketPricePresentation = marketPricePresentation;
     }
 
     @Override
@@ -159,11 +156,38 @@ public class WithdrawalView extends ActivatableView<StackPane, Void> {
         balanceBox.setAlignment(Pos.CENTER);
         VBox.setMargin(balanceBox, new Insets(2, 0, 6, 0));
 
-        // destination address: single line, monospace, with a green check once it validates
+        // destination address: one line that grows to show a whole address, monospace, with a green check once it validates
         Label addressLabel = fieldLabel(Res.get("funds.withdrawal.destinationAddress"));
-        addressField = new InputTextField();
+        addressField = new HavenoTextArea();
         addressField.setLabelFloat(false);
+        addressField.setWrapText(true);
+        GUIUtil.fitRows(addressField, 1, 4); // grows from one line to fit the address
         addressField.getStyleClass().add("send-address-field");
+        addressField.addEventFilter(InputMethodEvent.INPUT_METHOD_TEXT_CHANGED, e -> {
+            composing = e.getComposed().stream().anyMatch(run -> !run.getText().isEmpty());
+            String committed = e.getCommitted().replaceAll("\\s", "");
+            if (!committed.equals(e.getCommitted())) { // normalize committed text without changing the active composition
+                e.consume();
+                addressField.fireEvent(new InputMethodEvent(e.getEventType(), e.getComposed(), committed, e.getCaretPosition()));
+            }
+        });
+        addressField.setTextFormatter(new TextFormatter<>(change -> { // addresses never contain whitespace, so drop it as entered, except while an input method composes
+            String text = change.getText().replaceAll("\\s", "");
+            if (!composing && text.length() != change.getText().length()) {
+                change.setText(text);
+                int end = change.getRangeStart() + text.length();
+                change.selectRange(end, end); // setText leaves the caret where the unstripped text would have ended
+            }
+            return change;
+        }));
+        addressField.addEventFilter(KeyEvent.KEY_PRESSED, e -> { // plain enter sends and plain tab moves on, as in a single line field
+            boolean modified = e.isShiftDown() || e.isControlDown() || e.isAltDown() || e.isMetaDown();
+            if (e.getCode() == KeyCode.ENTER) {
+                if (!modified) sendButton.fire();
+            } else if (e.getCode() == KeyCode.TAB && !modified) amountField.requestFocus();
+            else return;
+            e.consume();
+        });
         addressCheck = new MaterialDesignIconView(MaterialDesignIcon.CHECK, "1.25em");
         addressCheck.getStyleClass().add("send-valid-check");
         addressCheck.setMouseTransparent(true);
@@ -203,10 +227,10 @@ public class WithdrawalView extends ActivatableView<StackPane, Void> {
         noteArea = new HavenoTextArea();
         noteArea.setLabelFloat(false);
         noteArea.setWrapText(true);
-        noteArea.setPrefRowCount(3); // shows two full lines (the skin clips the last ~half row)
+        GUIUtil.fitRows(noteArea, 2);
         VBox noteGroup = new VBox(5, noteLabel, noteArea);
 
-        // send action
+        // send action, showing a busy spinner inside the button while a send is building
         sendButton = new AutoTooltipButton(Res.get("funds.withdrawal.send"));
         sendButton.getStyleClass().add("action-button");
         sendButton.setDefaultButton(true);
@@ -214,25 +238,23 @@ public class WithdrawalView extends ActivatableView<StackPane, Void> {
         sendButton.setDisable(true);
         sendButton.setOnAction(event -> onSend());
         VBox.setMargin(sendButton, new Insets(10, 0, 0, 0));
+        spinningWheel = new BusyAnimation(false);
+        setButtonBusyContent(sendButton, spinningWheel).setText(Res.get("funds.withdrawal.preparing"));
 
-        card = new VBox(16, heading, balanceBox, addressGroup, amountGroup, noteGroup, sendButton);
+        form = new VBox(16, addressGroup, amountGroup, noteGroup);
+        VBox card = new VBox(16, heading, balanceBox, form, sendButton);
         card.getStyleClass().add("send-card");
         card.setAlignment(Pos.TOP_CENTER);
         card.setFillWidth(true);
         card.setMaxWidth(520);
         card.setMaxHeight(Region.USE_PREF_SIZE);
 
-        // busy spinner centered over the card while a send is building
-        spinningWheel = new BusyAnimation(false);
-        StackPane cardStack = new StackPane(card, spinningWheel);
-        StackPane.setAlignment(spinningWheel, Pos.CENTER);
-
         // root the card at a window-height-based top offset, like the receive tab
         Region topSpacer = new Region();
         Region bottomSpacer = new Region();
         topSpacer.setMinHeight(14);
         VBox.setVgrow(bottomSpacer, Priority.ALWAYS);
-        VBox layoutBox = new VBox(topSpacer, cardStack, bottomSpacer);
+        VBox layoutBox = new VBox(topSpacer, card, bottomSpacer);
         layoutBox.setAlignment(Pos.TOP_CENTER);
         layoutBox.setFillWidth(true);
         topSpacer.prefHeightProperty().bind(Bindings.createDoubleBinding(() ->
@@ -252,7 +274,6 @@ public class WithdrawalView extends ActivatableView<StackPane, Void> {
             }
         };
         priceChangeListener = (observable, oldValue, newValue) -> {
-            if (amountInFiat && !sendMax) amount = amountOrNull(); // fiat input stays authoritative as the price moves
             updateBalanceDisplay();
             updateAmountFeedback(false);
             updateSendButtonState();
@@ -267,12 +288,12 @@ public class WithdrawalView extends ActivatableView<StackPane, Void> {
         amountListener = (observable, oldValue, newValue) -> {
             if (amountField.isFocused()) {
                 sendMax = false; // disable max if amount changed while focused
-                amount = amountOrNull();
             }
             updateAmountFeedback(false);
             updateSendButtonState();
         };
         amountFocusListener = (observable, oldValue, newValue) -> {
+            if (newValue && sendMax) UserThread.execute(amountField::selectAll); // typing an amount replaces the max
             // on focus out reformat a valid amount, or flag an invalid one (leaving the input visible), unless sending max
             if (oldValue && !newValue && !sendMax) {
                 BigInteger parsed = amountOrNull();
@@ -285,7 +306,6 @@ public class WithdrawalView extends ActivatableView<StackPane, Void> {
     @Override
     protected void activate() {
         if (sending) showLoadingIndicator(); // still building the last send, keep indicating it
-        if (amountInFiat && !sendMax) amount = amountOrNull(); // price may have moved while away
         updateBalanceDisplay();
         updateAmountFeedback(false);
         updateSendButtonState();
@@ -295,9 +315,12 @@ public class WithdrawalView extends ActivatableView<StackPane, Void> {
         amountField.textProperty().addListener(amountListener);
         amountField.focusedProperty().addListener(amountFocusListener);
         xmrWalletService.addBalanceListener(balanceListener);
-        priceFeedService.updateCounterProperty().addListener(priceChangeListener);
+        marketPricePresentation.balancePriceProperty().addListener(priceChangeListener);
 
-        GUIUtil.requestFocus(addressField);
+        UserThread.execute(() -> {
+            addressField.requestFocus();
+            addressField.selectAll();
+        });
     }
 
     @Override
@@ -308,7 +331,7 @@ public class WithdrawalView extends ActivatableView<StackPane, Void> {
         amountField.textProperty().removeListener(amountListener);
         amountField.focusedProperty().removeListener(amountFocusListener);
         xmrWalletService.removeBalanceListener(balanceListener);
-        priceFeedService.updateCounterProperty().removeListener(priceChangeListener);
+        marketPricePresentation.balancePriceProperty().removeListener(priceChangeListener);
     }
 
 
@@ -317,10 +340,9 @@ public class WithdrawalView extends ActivatableView<StackPane, Void> {
     ///////////////////////////////////////////////////////////////////////////////////////////
 
     private void onMax() {
-        BigInteger available = xmrWalletService.getAvailableBalance();
-        amountField.setText(amountInFiat ? formatXmrToFiat(available) : HavenoUtils.formatXmr(available));
+        amountField.setText(Res.get("funds.withdrawal.max")); // the amount is known once the wallet creates the txs
+        amountField.selectAll();
         sendMax = true; // after setText, so the text listener can't clear it while the field has focus
-        amount = null; // set amount when tx created
         updateAmountFeedback(false);
         updateSendButtonState();
     }
@@ -334,69 +356,70 @@ public class WithdrawalView extends ActivatableView<StackPane, Void> {
     private void setAmountCurrency(boolean inFiat) {
         amountInFiat = inFiat;
         TradeCurrency currency = preferences.getPreferredTradeCurrency();
-        currencyToggle.setText(inFiat && currency != null ? currency.getCode() : "XMR");
+        currencyToggle.setText(inFiat && currency != null ? CurrencyUtil.getCurrencyCodeBase(currency.getCode()) : "XMR");
+        updateCurrencyToggle();
         sendMax = false;
-        amount = BigInteger.ZERO;
         amountField.setText("");
         updateAmountFeedback(false);
         updateSendButtonState();
     }
 
     private void onSend() {
-        if (!sendMax) amount = parsedAmount(); // lock the conversion at click time
+        String withdrawToAddress = strippedAddress();
+        boolean sendMax = this.sendMax;
+        BigInteger amount;
+        try {
+            amount = sendMax ? null : parsedAmount(); // lock the conversion at click time
+        } catch (IllegalArgumentException e) {
+            new Popup().warning(e instanceof NumberFormatException ? Res.get("validation.NaN") : e.getMessage()).show();
+            return;
+        }
         String note = noteArea.getText(); // capture now; the form may reset before the tx is relayed
         showLoadingIndicator();
         new Thread(() -> {
-            onWithdraw(note);
+            onWithdraw(withdrawToAddress, amount, sendMax, note);
             Platform.runLater(this::hideLoadingIndicator);
         }).start();
     }
 
-    private void onWithdraw(String note) {
+    private void onWithdraw(String withdrawToAddress, BigInteger amount, boolean sendMax, String note) {
         if (GUIUtil.isReadyForTxBroadcastOrShowPopup(xmrWalletService)) {
             try {
-
-                // collect tx fields to local variables
-                String withdrawToAddress = strippedAddress();
-                boolean sendMax = this.sendMax;
-                BigInteger amount = this.amount;
 
                 // validate address
                 if (!MoneroUtils.isValidAddress(withdrawToAddress, XmrWalletService.getMoneroNetworkType())) {
                     throw new IllegalArgumentException(Res.get("validation.xmr.invalidAddress"));
                 }
 
-                // set max amount if requested
-                if (sendMax) amount = xmrWalletService.getAvailableBalance();
-
                 // check sufficient available balance
-                if (amount.compareTo(BigInteger.ZERO) <= 0) throw new RuntimeException(Res.get("portfolio.pending.step5_buyer.amountTooLow"));
+                if ((sendMax ? xmrWalletService.getAvailableBalance() : amount).compareTo(BigInteger.ZERO) <= 0) throw new RuntimeException(Res.get("portfolio.pending.step5_buyer.amountTooLow"));
 
-                // create tx
-                MoneroTxWallet tx = null;
+                // create txs, which can be several, where max sweeps every output worth its fee
+                List<MoneroTxWallet> txs = null;
                 for (int i = 0; i < TradeProtocol.MAX_ATTEMPTS; i++) {
                     MoneroRpcConnection sourceConnection = xmrWalletService.getXmrConnectionService().getConnection();
-                    try {
-                        log.info("Creating withdraw tx");
-                        long startTime = System.currentTimeMillis();
-                        tx = xmrWalletService.createTx(new MoneroTxConfig()
-                                .setAccountIndex(0)
-                                .setAmount(amount)
-                                .setAddress(withdrawToAddress)
-                                .setSubtractFeeFrom(sendMax ? Arrays.asList(0) : null));
-                        log.info("Done creating withdraw tx in {} ms", System.currentTimeMillis() - startTime);
-                        break;
-                    } catch (Exception e) {
-                        if (HavenoUtils.isInvalidTx(e)) throw e;
-                        log.warn("Error creating withdraw tx, attempt={}/{}, error={}", i + 1, TradeProtocol.MAX_ATTEMPTS, e.getMessage());
-                        if (i == TradeProtocol.MAX_ATTEMPTS - 1) throw e;
-                        if (xmrWalletService.getXmrConnectionService().isConnected()) xmrWalletService.requestConnectionSwitchSynchronous(sourceConnection); // TODO: use xmrWalletService.handleMainWalletError instead and make this private?
-                        HavenoUtils.waitFor(TradeProtocol.REPROCESS_DELAY_MS); // wait before retrying
+                    synchronized (xmrWalletService.getWalletLock()) { // hold through recovery so it cannot interrupt another wallet operation
+                        try {
+                            log.info("Creating withdraw tx");
+                            long startTime = System.currentTimeMillis();
+                            txs = sendMax ? xmrWalletService.createSweepTxs(withdrawToAddress) : xmrWalletService.createTxs(new MoneroTxConfig()
+                                    .setAccountIndex(0)
+                                    .setAmount(amount)
+                                    .setAddress(withdrawToAddress));
+                            log.info("Done creating withdraw tx in {} ms", System.currentTimeMillis() - startTime);
+                            break;
+                        } catch (Exception e) {
+                            if (HavenoUtils.isInvalidTx(e)) throw e;
+                            log.warn("Error creating withdraw tx, attempt={}/{}, error={}", i + 1, TradeProtocol.MAX_ATTEMPTS, e.getMessage());
+                            xmrWalletService.handleMainWalletError(e, sourceConnection, i + 1);
+                            if (i == TradeProtocol.MAX_ATTEMPTS - 1) throw e;
+                        }
                     }
+                    HavenoUtils.waitFor(TradeProtocol.REPROCESS_DELAY_MS); // wait before retrying
                 }
 
                 // popup confirmation message
-                popupConfirmationMessage(tx, note);
+                popupConfirmationMessage(txs, note);
             } catch (Throwable e) {
                 log.warn("Error creating withdraw tx", e);
                 if (HavenoUtils.isNotEnoughMoney(e)) new Popup().warning(Res.get("funds.withdrawal.notEnoughFunds")).show();
@@ -406,37 +429,71 @@ public class WithdrawalView extends ActivatableView<StackPane, Void> {
     }
 
 
-    private void popupConfirmationMessage(MoneroTxWallet tx, String note) {
-        String withdrawToAddress = tx.getOutgoingTransfer().getDestinations().get(0).getAddress();
-        BigInteger receiverAmount = tx.getOutgoingTransfer().getDestinations().get(0).getAmount();
-        BigInteger fee = tx.getFee();
-        new WithdrawConfirmationWindow(receiverAmount, fee, withdrawToAddress, this::getFiatText)
+    private void popupConfirmationMessage(List<MoneroTxWallet> txs, String note) {
+        String withdrawToAddress = txs.get(0).getOutgoingTransfer().getDestinations().get(0).getAddress();
+        new WithdrawConfirmationWindow(getReceiverAmount(txs), getFee(txs), withdrawToAddress, txs.size(), this::getFiatText)
                 .onAction(() -> {
                     if (xmrWalletService.isWalletEncrypted()) {
                         walletPasswordWindow.headLine(Res.get("walletPasswordWindow.headline")).onSuccess(() -> {
-                            relayTx(tx, withdrawToAddress, receiverAmount, fee, note);
+                            relayTxs(txs, withdrawToAddress, note);
                         }).hideForgotPasswordButton().show();
                     } else {
-                        relayTx(tx, withdrawToAddress, receiverAmount, fee, note);
+                        relayTxs(txs, withdrawToAddress, note);
                     }
                 })
                 .show();
     }
 
-    private void relayTx(MoneroTxWallet tx, String withdrawToAddress, BigInteger receiverAmount, BigInteger fee, String note) {
-        try {
-            synchronized (xmrWalletService.getWalletLock()) {
-                xmrWalletService.getWallet().relayTx(tx);
-                xmrWalletService.getWallet().setTxNote(tx.getHash(), note); // TODO (monero-java): tx note does not persist when tx created then relayed
-                new TxWithdrawWindow(tx.getHash(), withdrawToAddress, receiverAmount, fee, xmrWalletService.getWallet().getTxNote(tx.getHash()),
-                        this::getFiatText, xmrWalletService, preferences).show();
-                log.debug("onWithdraw onSuccess tx ID:{}", tx.getHash());
-                reset(); // the draft is kept across navigation, so clear it once the send completes
+    private void relayTxs(List<MoneroTxWallet> txs, String withdrawToAddress, String note) {
+        showLoadingIndicator();
+        new Thread(() -> { // the wallet calls would otherwise block the user thread
+            List<MoneroTxWallet> relayedTxs = new ArrayList<>(); // a tx can fail to relay after others were relayed
+            try {
+                synchronized (xmrWalletService.getWalletLock()) {
+                    try {
+                        for (MoneroTxWallet tx : txs) {
+                            xmrWalletService.getWallet().relayTx(tx);
+                            relayedTxs.add(tx);
+                            try {
+                                xmrWalletService.getWallet().setTxNote(tx.getHash(), note); // TODO (monero-java): tx note does not persist when tx created then relayed
+                            } catch (Exception e) {
+                                log.warn("Error setting note after relaying withdraw tx: {}", e.getMessage());
+                            }
+                        }
+                    } finally {
+                        try {
+                            if (!relayedTxs.isEmpty()) xmrWalletService.saveWallet(); // a force close would otherwise discard the tx key, destination and note
+                        } catch (Exception e) {
+                            log.warn("Error saving wallet after relaying withdraw tx: {}", e.getMessage());
+                        }
+                    }
+                }
+                UserThread.execute(() -> showSentWindow(txs, withdrawToAddress, note));
+            } catch (Exception e) {
+                e.printStackTrace();
+                UserThread.execute(() -> {
+                    if (!relayedTxs.isEmpty()) showSentWindow(relayedTxs, withdrawToAddress, note); // the warning opens above it
+                    new Popup().warning(e.getMessage()).show();
+                });
+            } finally {
+                UserThread.execute(this::hideLoadingIndicator);
             }
-        } catch (Exception e) {
-            e.printStackTrace();
-            new Popup().warning(e.getMessage()).show();
-        }
+        }).start();
+    }
+
+    private void showSentWindow(List<MoneroTxWallet> txs, String withdrawToAddress, String note) {
+        List<String> txIds = txs.stream().map(MoneroTxWallet::getHash).collect(Collectors.toList());
+        new TxWithdrawWindow(txIds, withdrawToAddress, getReceiverAmount(txs), getFee(txs), note, this::getFiatText, xmrWalletService, preferences).show();
+        log.debug("onWithdraw onSuccess tx IDs:{}", txIds);
+        reset(); // the draft is kept across navigation, so clear it once txs are sent
+    }
+
+    private static BigInteger getReceiverAmount(List<MoneroTxWallet> txs) {
+        return txs.stream().map(tx -> tx.getOutgoingTransfer().getDestinations().get(0).getAmount()).reduce(BigInteger.ZERO, BigInteger::add);
+    }
+
+    private static BigInteger getFee(List<MoneroTxWallet> txs) {
+        return txs.stream().map(MoneroTxWallet::getFee).reduce(BigInteger.ZERO, BigInteger::add);
     }
 
 
@@ -447,42 +504,58 @@ public class WithdrawalView extends ActivatableView<StackPane, Void> {
     private void showLoadingIndicator() {
         sending = true;
         spinningWheel.play();
-        card.setDisable(true); // dim and lock the form, leaving the spinner crisp on top
+        form.setDisable(true); // lock the fields, leaving the heading and balance crisp
+        sendButton.setDisable(true);
     }
 
     private void hideLoadingIndicator() {
         sending = false;
         spinningWheel.stop();
-        card.setDisable(false);
+        form.setDisable(false);
+        updateSendButtonState();
     }
 
     private void updateBalanceDisplay() {
+        updateBalanceEstimate();
+
+        // clear fiat input if the preferred currency changed while away
+        TradeCurrency currency = preferences.getPreferredTradeCurrency();
+        if (amountInFiat && (currency == null || !CurrencyUtil.getCurrencyCodeBase(currency.getCode()).equals(currencyToggle.getText()))) {
+            setAmountCurrency(false);
+        }
+        updateCurrencyToggle();
+    }
+
+    // switching to fiat input needs a market price; a fiat draft is kept to convert at the next price
+    private void updateCurrencyToggle() {
+        boolean visible = amountInFiat || marketPrice() != null;
+        currencyToggle.setVisible(visible);
+        currencyToggle.setManaged(visible);
+    }
+
+    private void updateBalanceEstimate() {
         BigInteger available = xmrWalletService.getAvailableBalance();
         balanceAmountLabel.setText(HavenoUtils.formatXmr(available, true));
-        String fiat = getFiatText(available);
+        String fiat = available.signum() == 0 ? null
+                : DisplayUtils.formatBalanceEstimate(available, marketPricePresentation.balancePriceProperty().get());
         balanceFiatLabel.setText(fiat == null ? "" : fiat);
         balanceFiatLabel.setVisible(fiat != null);
         balanceFiatLabel.setManaged(fiat != null);
-
-        // fiat input needs a market price; hide the toggle and fall back to XMR while there is none
-        boolean hasPrice = marketPrice() != null;
-        currencyToggle.setVisible(hasPrice);
-        currencyToggle.setManaged(hasPrice);
-        if (!hasPrice && amountInFiat) setAmountCurrency(false);
     }
 
     // show the amount in the other currency, or an invalid-input / over-balance error below the field
     private void updateAmountFeedback(boolean flagInvalid) {
         BigInteger available = xmrWalletService.getAvailableBalance();
         BigInteger parsed = sendMax ? available : amountOrNull();
-        boolean invalid = parsed == null; // non-blank input that isn't a number
+        boolean invalid = parsed == null; // non-blank input that cannot be converted
         boolean overBalance = !invalid && parsed.compareTo(available) > 0;
+        boolean priceUnavailable = amountInFiat && marketPrice() == null;
 
-        // surface the invalid error once flagged on focus out, and keep it until the input parses (mirrors the address field)
-        amountErrorFlagged = invalid && (flagInvalid || amountErrorFlagged);
+        // surface the invalid error once flagged on focus out or without a price, and keep it until the input parses (mirrors the address field)
+        amountErrorFlagged = invalid && (flagInvalid || amountErrorFlagged || priceUnavailable);
         boolean error = amountErrorFlagged || overBalance;
-        String content = amountErrorFlagged ? Res.get("validation.NaN")
-                : invalid ? null
+        String content = amountErrorFlagged ? Res.get(priceUnavailable ? "funds.withdrawal.priceUnavailable" : "validation.NaN")
+                : invalid || sendMax ? null
                 : overBalance ? Res.get("funds.withdrawal.notEnoughFunds")
                 : (amountInFiat ? getXmrText(parsed) : getFiatText(parsed));
 
@@ -499,7 +572,7 @@ public class WithdrawalView extends ActivatableView<StackPane, Void> {
         boolean amountValid = sendMax
                 ? available.signum() > 0
                 : parsed != null && parsed.signum() > 0 && parsed.compareTo(available) <= 0;
-        sendButton.setDisable(!(isAddressValid() && amountValid));
+        sendButton.setDisable(sending || !(isAddressValid() && amountValid)); // balance updates during a send must not re-enable it
     }
 
     // sync the green check and the error label; the error appears when flagged (focus out) and stays until valid
@@ -531,12 +604,7 @@ public class WithdrawalView extends ActivatableView<StackPane, Void> {
     // the amount approximated in the user's preferred currency, or null while no price is available
     private String getFiatText(BigInteger atomicAmount) {
         if (atomicAmount == null || atomicAmount.signum() <= 0) return null;
-        MarketPrice price = marketPrice();
-        if (price == null) return null;
-        int decimals = fiatMaxDecimals();
-        double fiatValue = MathUtils.roundDouble(HavenoUtils.atomicUnitsToXmr(atomicAmount) * price.getPrice(), decimals);
-        fiatFormat.setMaximumFractionDigits(decimals);
-        return "≈ " + fiatFormat.format(fiatValue) + " " + preferences.getPreferredTradeCurrency().getCode();
+        return DisplayUtils.formatBalanceEstimate(atomicAmount, marketPrice());
     }
 
     // crypto and precious-metal prices need up to 8 decimals; fiat uses 2 (trailing zeros trimmed)
@@ -545,37 +613,26 @@ public class WithdrawalView extends ActivatableView<StackPane, Void> {
         return currency != null && CurrencyUtil.isPricePrecise(currency.getCode()) ? 8 : 2;
     }
 
-    // the field's value as atomic XMR (from fiat when that's the input unit); ZERO when blank, throws on malformed input
+    // the field's value as atomic XMR (from fiat when that's the input unit); ZERO when blank, throws if conversion fails
     private BigInteger parsedAmount() {
         String text = amountField.getText();
         if (text == null || text.trim().isEmpty()) return BigInteger.ZERO;
-        return amountInFiat ? parseFiatToXmr(text) : HavenoUtils.parseXmr(text.trim());
+        BigInteger amount = amountInFiat ? DisplayUtils.parseFiatToXmr(text, marketPrice()) : HavenoUtils.parseXmr(text.trim());
+        if (amount.compareTo(BigInteger.valueOf(Long.MAX_VALUE)) > 0) throw new NumberFormatException("Amount out of range: " + text); // formatted as a long
+        return amount;
     }
 
-    // parsed amount, ZERO when blank, or null when the input isn't a valid number
+    // parsed amount, ZERO when blank, or null when the input cannot be converted
     private BigInteger amountOrNull() {
         try {
             return parsedAmount();
-        } catch (NumberFormatException e) {
+        } catch (IllegalArgumentException e) {
             return null;
         }
     }
 
-    // convert fiat input to atomic XMR at the current market price, rounded to 8 decimals; throws on malformed input
-    private BigInteger parseFiatToXmr(String fiatInput) {
-        MarketPrice price = marketPrice();
-        if (price == null || fiatInput == null || fiatInput.trim().isEmpty()) return BigInteger.ZERO;
-        double fiatAmount = Double.parseDouble(fiatInput.trim());
-        return HavenoUtils.parseXmr(String.format(Locale.US, "%.8f", fiatAmount / price.getPrice()));
-    }
-
-    // plain fiat value, kept parseable by parseFiatToXmr (no grouping or currency code)
     private String formatXmrToFiat(BigInteger atomicXmr) {
-        MarketPrice price = marketPrice();
-        if (price == null || atomicXmr == null) return "";
-        int decimals = fiatMaxDecimals();
-        plainFiatFormat.setMaximumFractionDigits(decimals);
-        return plainFiatFormat.format(MathUtils.roundDouble(HavenoUtils.atomicUnitsToXmr(atomicXmr) * price.getPrice(), decimals));
+        return DisplayUtils.formatXmrToFiat(atomicXmr, marketPrice(), fiatMaxDecimals());
     }
 
     private String getXmrText(BigInteger atomicAmount) {
@@ -588,7 +645,7 @@ public class WithdrawalView extends ActivatableView<StackPane, Void> {
         TradeCurrency currency = preferences.getPreferredTradeCurrency();
         if (currency == null) return null;
         MarketPrice price = priceFeedService.getMarketPrice(currency.getCode());
-        return price != null && price.isPriceAvailable() ? price : null;
+        return DisplayUtils.isValidEstimatePrice(price) ? price : null;
     }
 
     private void reset() {

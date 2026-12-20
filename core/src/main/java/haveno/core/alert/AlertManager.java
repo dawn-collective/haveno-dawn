@@ -20,6 +20,7 @@ package haveno.core.alert;
 import com.google.common.base.Charsets;
 import com.google.inject.Inject;
 import com.google.inject.name.Named;
+import haveno.common.app.DawnConfig;
 import haveno.common.app.DevEnv;
 import haveno.common.config.Config;
 import haveno.common.crypto.KeyRing;
@@ -52,7 +53,7 @@ public class AlertManager {
     private final ObjectProperty<Alert> alertMessageProperty = new SimpleObjectProperty<>();
     private final boolean useDevPrivilegeKeys;
 
-    // Track verified alerts by creation time so the newest wins and removal falls back to the next newest.
+    // Track verified alerts by signed creation time so the newest wins and removal falls back to the next newest.
     private final Map<Alert, Long> addedAlerts = new HashMap<>();
     private long alertMessageCreationTimeStamp = Long.MIN_VALUE;
 
@@ -107,7 +108,7 @@ public class AlertManager {
                     "02d3beb1293ca2ca14e6d42ca8bd18089a62aac62fd6bb23923ee6ead46ac60fba",
                     "0374dd70f3fa6e47ec5ab97932e1cec6233e98e6ae3129036b17118650c44fd3de");
         case XMR_MAINNET:
-            return List.of();
+            return DawnConfig.ADMIN_KEYS;
         default:
             throw new RuntimeException("Unhandled base currency network: " + Config.baseCurrencyNetwork());
         }
@@ -127,7 +128,7 @@ public class AlertManager {
         if (protectedStoragePayload instanceof Alert) {
             Alert alert = (Alert) protectedStoragePayload;
             if (!verifySignature(alert)) return;
-            long creationTimeStamp = protectedStorageEntry.getCreationTimeStamp();
+            long creationTimeStamp = alert.getCreationTimeStamp();
             addedAlerts.merge(alert, creationTimeStamp, Math::max);
             if (creationTimeStamp > alertMessageCreationTimeStamp) setAlertMessage(alert, creationTimeStamp);
         }
@@ -196,15 +197,19 @@ public class AlertManager {
         String alertMessageAsHex = Utils.HEX.encode(alert.getMessage().getBytes(Charsets.UTF_8));
         String signatureAsBase64 = alertSigningKey.signMessage(alertMessageAsHex);
         alert.setSigAndPubKey(signatureAsBase64, keyRing.getSignatureKeyPair().getPublic());
+        alert.setCreationTimeStamp(System.currentTimeMillis());
+        alert.setMetadataSignature(alertSigningKey.signMessage(alert.getMetadataSignaturePayload()));
     }
 
     private boolean verifySignature(Alert alert) {
-        String alertMessageAsHex = Utils.HEX.encode(alert.getMessage().getBytes(Charsets.UTF_8));
+        String signature = alert.getMetadataSignature();
+        if (signature == null) return false;
+        String signaturePayload = alert.getMetadataSignaturePayload();
         for (String pubKeyAsHex : getPubKeyList()) {
             try {
-                ECKey.fromPublicOnly(HEX.decode(pubKeyAsHex)).verifyMessage(alertMessageAsHex, alert.getSignatureAsBase64());
+                ECKey.fromPublicOnly(HEX.decode(pubKeyAsHex)).verifyMessage(signaturePayload, signature);
                 return true;
-            } catch (SignatureException e) {
+            } catch (SignatureException | RuntimeException e) {
                 // ignore
             }
         }

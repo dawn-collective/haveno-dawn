@@ -73,7 +73,10 @@ public class Offer implements NetworkPayload, PersistablePayload {
     private final static double PRICE_TOLERANCE = 0.005;
 
     public static final String TRADE_PRICE_OUT_OF_TOLERANCE_MSG = "Trade price is too far away from our calculated offer price based on the market price.";
+    // Keep this wording stable because peers match it to preserve offers.
     public static final String MARKET_PRICE_NOT_AVAILABLE_MSG = "Market price required for calculating trade price is not available.";
+    public static final String PRICE_NOT_AVAILABLE_MSG = "The offer price is currently unavailable.";
+    public static final String OFFER_UNAVAILABLE_MSG = "is already taken or unavailable";
 
     ///////////////////////////////////////////////////////////////////////////////////////////
     // Enums
@@ -204,6 +207,7 @@ public class Offer implements NetworkPayload, PersistablePayload {
                         CryptoMoney.SMALLEST_UNIT_EXPONENT;
                 double scaled = MathUtils.scaleUpByPowerOf10(targetPriceAsDouble, precision);
                 final long roundedToLong = MathUtils.roundDoubleToLong(scaled);
+                if (roundedToLong <= 0) return null;
                 return Price.valueOf(counterCurrencyCode, roundedToLong);
             } catch (Exception e) {
                 log.error("Exception at getPrice / parseToFiat: " + e + "\n" +
@@ -228,6 +232,10 @@ public class Offer implements NetworkPayload, PersistablePayload {
 
     public void verifyTradePrice(long price, boolean refreshPriceOnFailure) throws TradePriceOutOfToleranceException,
             MarketPriceNotAvailableException, IllegalArgumentException {
+        checkArgument(price > 0, "tradePrice must be positive");
+        Price tradePrice = Price.valueOf(getCounterCurrencyCode(), price);
+        Volume minVolume = VolumeUtil.getAdjustedVolume(tradePrice.getVolumeByAmount(getMinAmount()), getPaymentMethodId());
+        checkArgument(minVolume.getValue() > 0, "Trade payment amount must not round to zero");
         if (!isUseMarketBasedPrice()) {
             checkArgument(price == getFixedPrice(),
                     "Takers price does not match offer price. " +
@@ -235,12 +243,9 @@ public class Offer implements NetworkPayload, PersistablePayload {
             return;
         }
 
-        Price tradePrice = Price.valueOf(getCounterCurrencyCode(), price);
         Price offerPrice = getPrice();
         if (offerPrice == null)
             throw new MarketPriceNotAvailableException(MARKET_PRICE_NOT_AVAILABLE_MSG);
-
-        checkArgument(price > 0, "tradePrice must be positive");
 
         double relation = (double) price / (double) offerPrice.getValue();
         double deviation = Math.abs(1 - relation);
@@ -433,6 +438,11 @@ public class Offer implements NetworkPayload, PersistablePayload {
             return Optional.empty();
     }
 
+    public boolean requiresSignedTaker() {
+        Map<String, String> extraDataMap = getExtraDataMap();
+        return extraDataMap != null && OfferPayload.REQUIRE_SIGNED_TAKER_ENABLED_VALUE.equals(extraDataMap.get(OfferPayload.REQUIRE_SIGNED_TAKER));
+    }
+
     public String getF2FCity() {
         if (getExtraDataMap() != null && getExtraDataMap().containsKey(OfferPayload.F2F_CITY))
             return getExtraDataMap().get(OfferPayload.F2F_CITY);
@@ -476,10 +486,14 @@ public class Offer implements NetworkPayload, PersistablePayload {
     }
 
     public String getPaymentMethodNameWithCountryCode() {
-        String method = this.getPaymentMethod().getShortName();
+        // resolve from the stored id so retired payment methods keep their name in history
+        String method = PaymentMethod.getDummyPaymentMethod(offerPayload.getPaymentMethodId()).getShortName();
         String methodCountryCode = this.getCountryCode();
-        if (methodCountryCode != null)
-            method = method + " (" + methodCountryCode + ")";
+        if (methodCountryCode != null) {
+            String countrySuffix = " (" + methodCountryCode + ")";
+            if (!method.endsWith(countrySuffix))
+                method += countrySuffix;
+        }
         return method;
     }
 

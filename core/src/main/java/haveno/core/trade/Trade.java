@@ -54,7 +54,10 @@ import haveno.core.network.MessageState;
 import haveno.core.offer.Offer;
 import haveno.core.offer.OfferDirection;
 import haveno.core.offer.OpenOffer;
+import haveno.core.payment.PaymentAccount;
+import haveno.core.payment.PaymentAccountFactory;
 import haveno.core.payment.payload.PaymentAccountPayload;
+import haveno.core.payment.payload.PaymentMethod;
 import haveno.core.proto.CoreProtoResolver;
 import haveno.core.proto.network.CoreNetworkProtoResolver;
 import haveno.core.support.dispute.Dispute;
@@ -69,8 +72,8 @@ import haveno.core.trade.protocol.ProcessModelServiceProvider;
 import haveno.core.trade.protocol.SellerProtocol;
 import haveno.core.trade.protocol.TradeListener;
 import haveno.core.trade.protocol.TradePeer;
+import haveno.core.trade.protocol.TradePeer.CancelState;
 import haveno.core.trade.protocol.TradeProtocol;
-import haveno.core.trade.statistics.TradeStatisticsManager;
 import haveno.core.util.PriceUtil;
 import haveno.core.util.VolumeUtil;
 import haveno.core.xmr.exceptions.WalletUnavailableException;
@@ -135,6 +138,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
 import java.util.Optional;
@@ -156,21 +160,21 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
     @Getter
     public final Object lock = new Object();
     private static final String MONERO_TRADE_WALLET_PREFIX = "xmr_trade_";
-    private static final long SHUTDOWN_TIMEOUT_MS = Config.baseCurrencyNetwork().isTestnet() ? 20000 : 60000;
-    private static final long SYNC_EVERY_NUM_BLOCKS = Config.baseCurrencyNetwork().isTestnet() ? 40 : 360; // ~1/2 day
+    private static final long SHUTDOWN_TIMEOUT_MS = Config.baseCurrencyNetwork().isLocal() ? 20000 : 60000;
+    private static final long SYNC_EVERY_NUM_BLOCKS = Config.baseCurrencyNetwork().isLocal() ? 40 : 360; // ~1/2 day
     private static final long DELETE_AFTER_NUM_BLOCKS = 2; // if deposit requested but not published
     private static final long EXTENDED_RPC_TIMEOUT_MS = 600000; // 10 minutes
     private static final boolean TRUST_DAEMON = true; // rescanning spent outputs requires a trusted daemon and only discloses the trade's deposit key images
     private static final long DELETE_AFTER_MS = TradeProtocol.TRADE_STEP_TIMEOUT_SECONDS * 1000L;
     private static final int NUM_CONFIRMATIONS_FOR_SCHEDULED_IMPORT = 5;
     public static final int NUM_BLOCKS_DEPOSITS_FINALIZED = 30; // ~1 hour before deposits are considered finalized
-    public static final int NUM_BLOCKS_PAYOUT_FINALIZED = Config.baseCurrencyNetwork().isTestnet() ? 60 : 720; // ~1 day before payout is considered finalized, after which the multisig wallet is retained but no longer opened or synced
-    public static final int NUM_BLOCKS_PAYOUT_DELETED = Config.baseCurrencyNetwork().isTestnet() ? 420 : 5040; // ~7 days before the retained multisig wallet is deleted (must be finalized first)
+    public static final int NUM_BLOCKS_PAYOUT_FINALIZED = Config.baseCurrencyNetwork().isLocal() ? 60 : 720; // ~1 day before payout is considered finalized, after which the multisig wallet is retained but no longer opened or synced
+    public static final int NUM_BLOCKS_PAYOUT_DELETED = Config.baseCurrencyNetwork().isLocal() ? 420 : 5040; // ~7 days before the retained multisig wallet is deleted (must be finalized first)
     private static final BigInteger MAX_PAYOUT_TX_CHANGE = BigInteger.valueOf(100000); // max atomic units left in multisig after payout
     public static final long DEFER_PUBLISH_MS = 25000; // 25 seconds
     public static final long POLL_WALLET_NORMALLY_DEFAULT_PERIOD_MS = 120000; // 2 minutes
     private static final long KEEP_ALIVE_PERIOD_MINS = 28; // connection to monerod times out after 30 mins of inactivity
-    private static final long TRADER_IDLE_SYNC_PERIOD_MS = Config.baseCurrencyNetwork().isTestnet() ? 75000 : KEEP_ALIVE_PERIOD_MINS * 60 * 1000;
+    private static final long TRADER_IDLE_SYNC_PERIOD_MS = Config.baseCurrencyNetwork().isLocal() ? 75000 : KEEP_ALIVE_PERIOD_MINS * 60 * 1000;
     private static final long MAX_REPROCESS_DELAY_SECONDS = 7200; // max delay to reprocess messages (once per 2 hours)
     private static final long REVERT_AFTER_NUM_CONFIRMATIONS = 3;
     private static final Object IDLE_BLOCK_POLLER_LOCK = new Object(); // global lock to serialize idle trade polling
@@ -188,7 +192,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
     public static final String PROTOCOL_VERSION = "protocolVersion"; // key for extraDataMap in trade statistics
     public BooleanProperty wasWalletPolledProperty = new SimpleBooleanProperty(false);
     public BooleanProperty wasWalletSyncedAndPolledProperty = new SimpleBooleanProperty(false);
-    private static final long MISSING_TXS_DELAY_MS = Config.baseCurrencyNetwork().isTestnet() ? 5000 : 30000;
+    private static final long MISSING_TXS_DELAY_MS = Config.baseCurrencyNetwork().isLocal() ? 5000 : 30000;
     private static final long DIRECT_SYNC_TIMEOUT_MS = 60000; // direct sync only refreshes after catching up, so fail fast
     private Long firstDepositTxMissingHeight; // height when we first saw missing deposit txs (to wait for a confirmation before reverting state)
     private Long firstPayoutTxMissingHeight; // height when we first saw missing payout tx (to wait for a confirmation before reverting state)
@@ -415,6 +419,10 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
 
     @Setter
     private long takeOfferDate;
+    @Getter
+    private long paymentSentDate; // local time payment was first marked sent, 0 if unknown
+    @Getter
+    private long paymentReceivedDate; // local time payment was first marked received, 0 if unknown
 
     // Initialization
     private static final int TOTAL_INIT_STEPS = 24; // total estimated steps
@@ -423,7 +431,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
     private double initProgress = 0;
     @Getter
     @Setter
-    private Exception initError;
+    private volatile Exception initError;
 
     //  Mutable
     private long amount;
@@ -451,7 +459,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
     @Setter
     private byte[] contractHash;
     @Nullable
-    private String errorMessage;
+    private volatile String errorMessage;
     @Getter
     @Setter
     @Nullable
@@ -482,8 +490,8 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
 
     //  Mutable
     @Getter
-    transient private boolean isInitialized;
-    transient private boolean isFullyInitialized;
+    transient private volatile boolean isInitialized;
+    transient private volatile boolean isFullyInitialized;
 
     // Added in v1.2.0
     transient private ObjectProperty<BigInteger> tradeAmountProperty;
@@ -535,9 +543,20 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
     private Long payoutHeight;
     private IdleBlockPoller idleBlockPoller;
     @Getter
-    private boolean isCompleted;
+    private volatile boolean isCompleted;
+    @Getter
+    private volatile long completedRevision;
     @Getter
     private final String challenge;
+    @Getter
+    @Setter
+    private volatile long tradeStatisticsPublishTime; // persisted so restarts resume the publish schedule, 0 until scheduled
+    @Getter
+    @Setter
+    private volatile boolean tradeStatisticsPublished; // set once enough peers confirmed the broadcast
+    @Getter
+    @Setter
+    private volatile boolean takerSignAgeVerified; // set by the maker once the taker's claimed account met the sign age of a signed taker offer
 
     ///////////////////////////////////////////////////////////////////////////////////////////
     // Constructors
@@ -667,9 +686,16 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
     public void initialize(ProcessModelServiceProvider serviceProvider) {
         if (isInitialized) throw new IllegalStateException(getClass().getSimpleName() + " " + getId() + " is already initialized");
 
-        // reset shut down state
+        // reset initialization and shut down state
+        initError = null;
+        isFullyInitialized = false;
         isShutDownStarted = false;
         isShutDown = false;
+
+        // close leftover offers before early returns or wallet errors when restoring a funded maker trade
+        if (isMaker() && isDepositsPublished()) {
+            processModel.getOpenOfferManager().closeSpentOffer(getOffer());
+        }
 
         // skip initialization if trade is complete
         // starting in v1.0.19, seller resends payment received message until acked or stored in mailbox
@@ -688,6 +714,9 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
 
         // reset states if not awaiting processing
         if (!isPayoutPublished()) {
+
+            // keep the seller's ack of the payment sent message over an earlier persisted state
+            if (this instanceof BuyerTrade && getSeller().isPaymentSentMessageAcked()) advanceState(Trade.State.SELLER_RECEIVED_PAYMENT_SENT_MSG);
 
             // reset buyer's payment sent state
             if (this instanceof BuyerTrade && (getState().ordinal() == Trade.State.BUYER_CONFIRMED_PAYMENT_SENT.ordinal() || getState() == State.BUYER_SEND_FAILED_PAYMENT_SENT_MSG)) {
@@ -773,6 +802,9 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
                     ThreadUtils.submitToPool(() -> {
                         processModel.getXmrWalletService().swapPayoutAddressEntryToAvailable(getId());
                     });
+
+                    // notify api clients last, so a failure cannot skip the steps above
+                    HavenoUtils.notificationService.sendTradeNotification(this, "Trade Payout Published", "The payout transaction has been published");
                 }
 
                 // handle when payout finalized
@@ -840,8 +872,10 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
 
         // trade is initialized
         isInitialized = true;
+    }
 
-        // init polling if deposit requested
+    void initializeWallet() {
+        if (!isInitialized || isFullyInitialized || isShutDownStarted) return;
         maybeInitPolling(false);
         isFullyInitialized = true;
     }
@@ -866,11 +900,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
                     }
                     return;
                 }
-                ThreadUtils.execute(() -> {
-                    if (isIdling() && !isPayoutFinalized()) {
-                        closeWallet();
-                    }
-                }, getId());
+                maybeCloseIdlingWallet();
             }, KEEP_ALIVE_PERIOD_MINS * 60);
         }
     }
@@ -916,7 +946,11 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
     }
 
     public void awaitInitialized() {
-        while (!isFullyInitialized) HavenoUtils.waitFor(100); // TODO: use proper notification and refactor isInitialized, fullyInitialized, and arbitrator idling
+        while (!isFullyInitialized) {
+            if (isShutDownStarted) throw new IllegalStateException("Trade shut down during initialization: " + getId());
+            if (initError != null) throw new IllegalStateException("Trade initialization failed: " + getId(), initError);
+            HavenoUtils.waitFor(100); // TODO: use proper notification and refactor isInitialized, fullyInitialized, and arbitrator idling
+        }
     }
 
     // TODO: throw if trade manager is null
@@ -946,8 +980,13 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
     }
 
     public void setCompleted(boolean completed) {
+        if (isCompleted != completed || completedRevision == 0) completedRevision = Math.incrementExact(completedRevision);
         this.isCompleted = completed;
         if (isInitialized && isFinished()) clearAndShutDown();
+    }
+
+    public boolean isReopened() {
+        return completedRevision > 0 && !isCompleted;
     }
 
     ///////////////////////////////////////////////////////////////////////////////////////////
@@ -1036,7 +1075,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
         return walletHeight.get();
     }
 
-    private String getWalletName() {
+    public String getWalletName() {
         return MONERO_TRADE_WALLET_PREFIX + getShortId() + "_" + getShortUid();
     }
 
@@ -1068,6 +1107,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
         if (isPayoutPublished()) return false;
         if (isArbitrator() && isDepositsConfirmed()) return true;
         if (!isDepositsUnlocked()) return false;
+        if ((isSeller() && isCancelAgreed()) || (isBuyer() && isCancelSigned())) return false; // the cancel payout may be published at any time
         if (isPaymentReceived() || isDisputeClosed()) return false;
         if (isBuyer() && !isDepositsFinalized()) return false;
         if (isSeller()) {
@@ -1111,10 +1151,16 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
         return errMsg.contains("Failed to parse hex") || errMsg.contains("Multisig info is for a different account");
     }
 
-    public void changeWalletPassword(String oldPassword, String newPassword) {
+    public void changeWalletPassword(String newPassword) {
         synchronized (walletLock) {
-            getWallet().changePassword(oldPassword, newPassword);
-            saveWallet();
+            if (!walletExists()) return;
+            try {
+                xmrWalletService.changeWalletPassword(getWalletName(), wallet, newPassword, TRUST_DAEMON);
+            } catch (Throwable e) {
+                // retain healthy handles when the service rejected the change before attempting a write
+                if (xmrWalletService.isPasswordRecoveryRequired()) wallet = null;
+                throw e;
+            }
         }
     }
 
@@ -1254,8 +1300,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
                     // retain a backup unless the payout is finalized, since the local state which justifies deletion could be wrong
                     if (!isPayoutFinalized()) {
                         log.info("Deleting wallet and retaining backup for {} {}", getClass().getSimpleName(), getId());
-                        if (!xmrWalletService.backupWallet(getWalletName())) throw new IllegalStateException("Refusing to delete wallet for " + getClass().getSimpleName() + " " + getId() + " because backing up the wallet failed");
-                        xmrWalletService.deleteWallet(getWalletName());
+                        xmrWalletService.deleteWalletAndRetainBackup(getWalletName());
                     } else {
                         log.info("Deleting wallet and backups for {} {}", getClass().getSimpleName(), getId());
                         xmrWalletService.deleteWallet(getWalletName());
@@ -1351,6 +1396,17 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
      * @return the payout tx when the trade is successfully completed
      */
     public MoneroTxWallet createPayoutTx() {
+        return createPayoutTx(false);
+    }
+
+    /**
+     * Create the payout tx which cancels the trade by returning each trader's deposit.
+     */
+    public MoneroTxWallet createCancelPayoutTx() {
+        return createPayoutTx(true);
+    }
+
+    private MoneroTxWallet createPayoutTx(boolean isCancel) {
 
         // check connection to monero daemon
         verifyDaemonConnection();
@@ -1366,7 +1422,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
                 for (int i = 0; i < TradeProtocol.MAX_ATTEMPTS; i++) {
                     MoneroRpcConnection sourceConnection = xmrConnectionService.getConnection();
                     try {
-                        MoneroTxWallet unsignedPayoutTx = doCreatePayoutTx();
+                        MoneroTxWallet unsignedPayoutTx = doCreatePayoutTx(isCancel);
                         log.info("Done creating unsigned payout tx for {} {}", getClass().getSimpleName(), getShortId());
                         return unsignedPayoutTx;
                     } catch (IllegalArgumentException | IllegalStateException e) {
@@ -1384,7 +1440,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
         }
     }
 
-    private MoneroTxWallet doCreatePayoutTx() {
+    private MoneroTxWallet doCreatePayoutTx(boolean isCancel) {
 
         // check if multisig import needed
         if (wallet.isMultisigImportNeeded()) throw new IllegalStateException("Cannot create payout tx because multisig import is needed for " + getClass().getSimpleName() + " " + getShortId());
@@ -1399,7 +1455,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
         Preconditions.checkNotNull(buyerPayoutAddress, "Buyer payout address must not be null");
         BigInteger sellerDepositAmount = getSeller().getDepositTx().getIncomingAmount();
         BigInteger buyerDepositAmount = hasBuyerAsTakerWithoutDeposit() ? BigInteger.ZERO : getBuyer().getDepositTx().getIncomingAmount();
-        BigInteger tradeAmount = getAmount();
+        BigInteger tradeAmount = isCancel ? BigInteger.ZERO : getAmount(); // the trade amount stays with the seller on cancel
         BigInteger buyerPayoutAmount = buyerDepositAmount.add(tradeAmount);
         BigInteger sellerPayoutAmount = sellerDepositAmount.subtract(tradeAmount);
 
@@ -1418,7 +1474,8 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
             else throw e;
         }
 
-        // update state
+        // update state unless canceling, which the peer has yet to agree to
+        if (isCancel) return payoutTx;
         BigInteger payoutTxFeeSplit = payoutTx.getFee().divide(BigInteger.valueOf(2));
         getBuyer().setPayoutTxFee(payoutTxFeeSplit);
         getBuyer().setPayoutAmount(HavenoUtils.getDestination(buyerPayoutAddress, payoutTx).getAmount());
@@ -1558,12 +1615,23 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
      * @param publish publishes the signed payout tx if true
      */
     public void processPayoutTx(String payoutTxHex, boolean sign, boolean publish) {
+        processPayoutTx(payoutTxHex, sign, publish, false);
+    }
+
+    /**
+     * Verify, sign and publish the seller's payout tx which cancels the trade by returning each trader's deposit.
+     */
+    public void processCancelPayoutTx(String payoutTxHex) {
+        processPayoutTx(payoutTxHex, true, true, true);
+    }
+
+    private void processPayoutTx(String payoutTxHex, boolean sign, boolean publish, boolean isCancel) {
         synchronized (walletLock) {
             synchronized (HavenoUtils.getWalletFunctionLock()) {
                 for (int i = 0; i < TradeProtocol.MAX_ATTEMPTS; i++) {
                     MoneroRpcConnection sourceConnection = xmrConnectionService.getConnection();
                     try {
-                        doProcessPayoutTx(payoutTxHex, sign, publish);
+                        doProcessPayoutTx(payoutTxHex, sign, publish, isCancel);
                         break;
                     } catch (IllegalArgumentException | IllegalStateException e) {
                         throw e;
@@ -1582,7 +1650,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
         }
     }
 
-    private void doProcessPayoutTx(String payoutTxHex, boolean sign, boolean publish) {
+    private void doProcessPayoutTx(String payoutTxHex, boolean sign, boolean publish, boolean isCancel) {
         log.info("Processing payout tx for {} {}", getClass().getSimpleName(), getId());
 
         // recover if missing wallet data
@@ -1593,7 +1661,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
         Contract contract = getContract();
         BigInteger sellerDepositAmount = getSeller().getDepositTx().getIncomingAmount();
         BigInteger buyerDepositAmount = hasBuyerAsTakerWithoutDeposit() ? BigInteger.ZERO : getBuyer().getDepositTx().getIncomingAmount();
-        BigInteger tradeAmount = getAmount();
+        BigInteger tradeAmount = isCancel ? BigInteger.ZERO : getAmount(); // the trade amount stays with the seller on cancel
 
         // describe payout tx
         MoneroTxSet describedTxSet = wallet.describeTxSet(new MoneroTxSet().setMultisigTxHex(payoutTxHex));
@@ -1623,7 +1691,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
         setPayoutTx(payoutTx);
 
         // check connection
-        boolean hadSignedPayoutTxHex = getPayoutTxHex() != null;
+        boolean hadSignedPayoutTxHex = getSignedPayoutTxHex(isCancel) != null;
         boolean doSign = sign && !hadSignedPayoutTxHex;
         if (doSign || publish) verifyDaemonConnection();
 
@@ -1640,8 +1708,8 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
                 throw new IllegalStateException(e);
             }
 
-            // verify miner fee is within tolerance unless outdated offer version
-            if (getOffer().getOfferPayload().getProtocolVersion() >= 2) {
+            // verify miner fee is within tolerance unless outdated offer version, which does not apply to a cancel
+            if (isCancel || getOffer().getOfferPayload().getProtocolVersion() >= 2) {
 
                 // verify fee is within tolerance of estimate from tx weight, else recreate payout tx to estimate fee
                 if (payoutTx.getWeight() != null) {
@@ -1649,44 +1717,62 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
                 } else {
                     log.info("Creating fee estimate tx for {} {}", getClass().getSimpleName(), getShortId());
                     saveWallet(); // save wallet before creating fee estimate tx
-                    MoneroTxWallet feeEstimateTx = createPayoutTx();
+                    MoneroTxWallet feeEstimateTx = createPayoutTx(isCancel);
                     HavenoUtils.verifyMinerFee(feeEstimateTx.getFee(), payoutTx.getFee());
                 }
                 log.info("Payout tx fee is within tolerance for {} {}", getClass().getSimpleName(), getShortId());
             }
 
             // set signed payout tx hex
-            setPayoutTxHex(signedPayoutTxHex);
+            setSignedPayoutTxHex(signedPayoutTxHex, isCancel);
 
             // describe result
-            describedTxSet = wallet.describeMultisigTxSet(getPayoutTxHex());
+            describedTxSet = wallet.describeMultisigTxSet(getSignedPayoutTxHex(isCancel));
             payoutTx = describedTxSet.getTxs().get(0);
             setPayoutTx(payoutTx);
         } else if (!sign) {
-            setPayoutTxHex(payoutTxHex); // record verified signed payout tx hex before publishing
+            setSignedPayoutTxHex(payoutTxHex, isCancel); // record verified signed payout tx hex before publishing
         }
 
-        // save trade state
+        // save trade state, durably before publishing a cancel payout since the buyer cannot mark the payment sent after
         saveWallet();
-        requestPersistence();
+        if (isCancel) {
+            try {
+                processModel.getTradeManager().persistNowAndWait();
+            } catch (Exception e) {
+                throw new IllegalStateException("Failed to persist signed cancel payout", e);
+            }
+        } else requestPersistence();
 
         // submit payout tx
         boolean doPublish = publish && !isPayoutPublished();
         if (doPublish) {
             try {
-                List<String> payoutTxIds = wallet.submitMultisigTxHex(getPayoutTxHex());
+                List<String> payoutTxIds = wallet.submitMultisigTxHex(getSignedPayoutTxHex(isCancel));
                 payoutTxId = payoutTxIds.get(0);
                 setPayoutStatePublished();
             } catch (Exception e) {
                 if (!isPayoutPublished()) {
-                    if (HavenoUtils.isTransactionRejected(e) || HavenoUtils.isMultisigError(e)) {
-                        if (!hadSignedPayoutTxHex) setPayoutTxHex(null); // clear hex recorded this call so a fresh payout tx can be processed
+                    // a cancel which reached the daemon keeps its hex, since the daemon could still publish it, and is submitted again
+                    boolean isRejectedCancel = isCancel && HavenoUtils.isTransactionRejected(e);
+                    if (!isRejectedCancel && (HavenoUtils.isTransactionRejected(e) || HavenoUtils.isMultisigError(e))) {
+                        if (!hadSignedPayoutTxHex) setSignedPayoutTxHex(null, isCancel); // clear hex recorded this call
                         throw new IllegalArgumentException(e);
                     }
                     throw new RuntimeException("Failed to submit payout tx for " + getClass().getSimpleName() + " " + getId() + ", error=" + e.getMessage(), e);
                 }
             }
         }
+    }
+
+    // the buyer's signed cancel payout tx is kept apart, so no other payout can publish it
+    private String getSignedPayoutTxHex(boolean isCancel) {
+        return isCancel ? getBuyer().getCancelPayoutTxHex() : getPayoutTxHex();
+    }
+
+    private void setSignedPayoutTxHex(String signedPayoutTxHex, boolean isCancel) {
+        if (isCancel) getBuyer().setCancelPayoutTxHex(signedPayoutTxHex);
+        else setPayoutTxHex(signedPayoutTxHex);
     }
 
     public void processDisputePayoutTx() {
@@ -1942,6 +2028,19 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
             byte[] peerPaymentAccountPayloadHash = this instanceof MakerTrade ? getContract().getTakerPaymentAccountPayloadHash() : getContract().getMakerPaymentAccountPayloadHash();
             HavenoUtils.verifyPaymentAccountPayloadHash(paymentAccountPayload, peerPaymentAccountPayloadHash, "peer");
 
+            // verify payment method of payment account payload, which the hash does not bind to the contract
+            String peerPaymentMethodId = this instanceof MakerTrade ? getContract().getTakerPaymentMethodId() : getContract().getMakerPaymentMethodId();
+            if (!peerPaymentMethodId.equals(paymentAccountPayload.getPaymentMethodId())) {
+                throw new IllegalArgumentException("Payment method of peer's payment account payload does not match contract, expected=" + peerPaymentMethodId + ", actual=" + paymentAccountPayload.getPaymentMethodId());
+            }
+
+            // bind the payload type to the method, including retired methods supported by the factory
+            PaymentAccount peerPaymentAccount = PaymentAccountFactory.getPaymentAccount(PaymentMethod.getDummyPaymentMethod(peerPaymentMethodId));
+            peerPaymentAccount.init();
+            if (!peerPaymentAccount.getPaymentAccountPayload().getClass().equals(paymentAccountPayload.getClass())) {
+                throw new IllegalArgumentException("Type of peer's payment account payload does not match contract payment method " + peerPaymentMethodId);
+            }
+
             // set payment account payload
             getTradePeer().setPaymentAccountPayload(paymentAccountPayload);
             processModel.getPaymentAccountDecryptedProperty().set(true);
@@ -2055,23 +2154,39 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
     private boolean clearProcessData() {
 
         // delete trade wallet
+        boolean changed;
         synchronized (walletLock) {
             if (!walletExists()) return false; // done if already cleared
             deleteWallet();
+            changed = !walletExists();
         }
 
         // TODO: clear other process data
-        if (isPayoutFinalized() || processModel.isPaymentReceivedMessagesAcked()) setPayoutTxHex(null);
+        if (isPayoutFinalized() || processModel.isPaymentReceivedMessagesAcked()) {
+            changed |= getPayoutTxHex() != null;
+            setPayoutTxHex(null);
+        }
         for (TradePeer peer : getAllPeers()) {
+            changed |= peer.getUpdatedMultisigHex() != null || peer.getDisputeClosedMessage() != null
+                    || peer.getPaymentSentMessage() != null || peer.getDepositTxHex() != null || peer.getDepositTxKey() != null;
             peer.setUpdatedMultisigHex(null);
             peer.setDisputeClosedMessage(null);
             peer.setPaymentSentMessage(null);
             peer.setDepositTxHex(null);
             peer.setDepositTxKey(null);
-            if (peer.isPaymentReceivedMessageAckedOrNacked() || isPayoutFinalized()) peer.setUnsignedPayoutTxHex(null);
-            if (peer.isPaymentReceivedMessageAckedOrNacked()) peer.setPaymentReceivedMessage(null);
+            changed |= peer.getCancelPayoutTxHex() != null || peer.getCancelTradeMessage() != null;
+            peer.setCancelPayoutTxHex(null);
+            peer.setCancelTradeMessage(null);
+            if (peer.isPaymentReceivedMessageAckedOrNacked() || isPayoutFinalized()) {
+                changed |= peer.getUnsignedPayoutTxHex() != null;
+                peer.setUnsignedPayoutTxHex(null);
+            }
+            if (peer.isPaymentReceivedMessageAckedOrNacked()) {
+                changed |= peer.getPaymentReceivedMessage() != null;
+                peer.setPaymentReceivedMessage(null);
+            }
         }
-        return true;
+        return changed;
     }
 
     private void removeDecryptedDirectMessageListener() {
@@ -2195,23 +2310,28 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
             return;
         }
 
-        // remove immediately if deposit not requested
+        // remove immediately if deposit not requested, else schedule retries below
         if (!isDepositRequested()) {
-            removeTradeOnError();
-            return;
+            if (removeTradeOnError()) return;
         }
 
         // remove immediately on deposit request nack if deposit txs verified unpublished, since they are only relayed on ack
         if (isDepositRequestFailed() && !(this instanceof ArbitratorTrade)) {
             try {
                 if (!hasPublishedDepositTx()) {
-                    removeTradeOnError();
-                    return;
+                    if (removeTradeOnError()) return;
+                } else {
+                    log.warn("Deposit tx published for {} {} despite deposit request nack, scheduling error handling", getClass().getSimpleName(), getShortId());
                 }
-                log.warn("Deposit tx published for {} {} despite deposit request nack, scheduling error handling", getClass().getSimpleName(), getShortId());
             } catch (Exception e) {
                 log.warn("Could not verify deposit txs unpublished for {} {} on deposit request nack, scheduling error handling: {}", getClass().getSimpleName(), getShortId(), e.getMessage());
             }
+        }
+
+        // wallet deletion can discover deposits while syncing
+        if (isDepositsPublished()) {
+            restoreDepositsPublishedTrade();
+            return;
         }
 
         // done if wallet already deleted
@@ -2264,7 +2384,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
                             onShutDownStarted();
                             ThreadUtils.submitToPool(() -> shutDown()); // run off thread
                         } else {
-                            removeTradeOnError();
+                            if (!removeTradeOnError()) return;
                         }
                     } else if (!isPayoutPublished()) {
 
@@ -2338,16 +2458,21 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
         processModel.getTradeManager().onMoveFailedTradeToPendingTrades(this);
     }
 
-    private void removeTradeOnError() {
+    private boolean removeTradeOnError() {
         synchronized (removeTradeOnErrorLock) {
 
             // skip if shutting down, superseded, or this instance is no longer tracked
-            if (isShutDownStarted || superseded || !processModel.getTradeManager().hasTradeInstance(this)) return;
+            if (isShutDownStarted || superseded || !processModel.getTradeManager().hasTradeInstance(this)) return true;
             log.warn("removeTradeOnError() for {} {}, state={}", getClass().getSimpleName(), getShortId(), getState());
 
-            // force close and re-open wallet in case stuck
+            // force close wallet in case stuck, then delete before releasing its reservations
             forceCloseWallet(false);
-            if (isDepositRequested()) getWallet();
+            deleteWallet();
+            if (isShutDownStarted || superseded || !processModel.getTradeManager().hasTradeInstance(this)) return true;
+            if (walletExists()) {
+                log.warn("Retaining {} {} after protocol error because its wallet could not be deleted", getClass().getSimpleName(), getShortId());
+                return false;
+            }
 
             // unreserve taker's key images
             if (this instanceof TakerTrade) {
@@ -2367,6 +2492,12 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
 
             // unregister trade
             processModel.getTradeManager().unregisterTrade(this);
+
+            // retry spent-input cleanup after releasing ownership, preserving any new trade reservation
+            if (this instanceof MakerTrade && openOffer.isPresent()) {
+                processModel.getOpenOfferManager().removeOpenOfferIfSpent(openOffer.get());
+            }
+            return true;
         }
     }
 
@@ -2431,6 +2562,12 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
             String message = "We got a state change to a previous phase for " + getClass().getSimpleName() + " " + getShortId() + "\n" +
                     "Old state is: " + this.state + ". New state is: " + state;
             log.warn(message);
+        }
+
+        // record when payment is first marked sent or received, excluding persisted state applied over the initial state
+        if (this.state != State.PREPARATION && state.getPhase().ordinal() > this.state.getPhase().ordinal()) {
+            if (state.getPhase() == Phase.PAYMENT_SENT && paymentSentDate == 0) paymentSentDate = System.currentTimeMillis();
+            if (state.getPhase() == Phase.PAYMENT_RECEIVED && paymentReceivedDate == 0) paymentReceivedDate = System.currentTimeMillis();
         }
 
         this.state = state;
@@ -2528,7 +2665,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
 
     public void setPeriodState(TradePeriodState tradePeriodState) {
         this.periodState = tradePeriodState;
-        tradePeriodStateProperty.set(tradePeriodState);
+        UserThread.execute(() -> tradePeriodStateProperty.set(tradePeriodState));
     }
 
     public void setAmount(BigInteger tradeAmount) {
@@ -2540,6 +2677,23 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
     public DisputeResult getDisputeResult() {
         if (getDisputes().isEmpty()) return null;
         return getDisputes().get(getDisputes().size() - 1).getDisputeResultProperty().get();
+    }
+
+    // amount an arbitrator's ruling paid the buyer beyond their security deposit, or null if no ruling paid out the trade
+    @Nullable
+    public BigInteger getArbitratedBuyerGain() {
+        if (!isPayoutPublished() || isPaymentReceived()) return null; // confirmed payments take precedence, as in setPayoutTx
+        DisputeResult ruling = getArbitrationRuling();
+        return ruling == null ? null : ruling.getBuyerPayoutAmountBeforeCost().subtract(getBuyer().getSecurityDeposit());
+    }
+
+    @Nullable
+    private DisputeResult getArbitrationRuling() {
+        return getDisputes().stream() // an arbitrator's mirrored ticket can lack the ruling
+                .map(dispute -> dispute.getDisputeResultProperty().get())
+                .filter(result -> result != null && result.getWinner() != null) // tickets can close without a ruling
+                .max(Comparator.comparing(DisputeResult::getCloseDate))
+                .orElse(null);
     }
 
     @Nullable
@@ -2568,7 +2722,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
 
     public void setErrorMessage(String errorMessage) {
         this.errorMessage = errorMessage;
-        errorMessageProperty.set(errorMessage);
+        UserThread.execute(() -> errorMessageProperty.set(errorMessage));
     }
 
     public void prependErrorMessage(String errorMessage) {
@@ -2580,7 +2734,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
         }
         String appendedErrorMessage = sb.toString();
         this.errorMessage = appendedErrorMessage;
-        errorMessageProperty.set(appendedErrorMessage);
+        UserThread.execute(() -> errorMessageProperty.set(appendedErrorMessage));
     }
 
 
@@ -2841,7 +2995,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
     }
 
     public boolean hasFailed() {
-        return errorMessageProperty().get() != null;
+        return errorMessage != null;
     }
 
     public boolean isInPreparation() {
@@ -2979,6 +3133,39 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
         return getPayoutState().ordinal() >= PayoutState.PAYOUT_PUBLISHED.ordinal();
     }
 
+    // traders can agree to cancel until the buyer first marks the payment sent, a dispute opens or the payout is published
+    public boolean isCancelPermitted() {
+        return !isArbitrator() && !hasBuyerAsTakerWithoutDeposit() && !isPaymentMarkedSent() && getPaymentSentDate() == 0 && !isPayoutPublished() && !getDisputeState().isDisputed();
+    }
+
+    // both traders asked to cancel, so the buyer can publish the seller's cancel payout
+    public boolean isCancelAgreed() {
+        return isCancelPermitted() && getBuyer().getCancelState() == CancelState.REQUESTED && getSeller().getCancelState() == CancelState.REQUESTED;
+    }
+
+    // the peer asked or agreed to cancel, which this trader can answer or, as the buyer, complete
+    public boolean isCancelActionable() {
+        if (!isCancelPermitted() || !isDepositsUnlocked() || getTradePeer().getCancelState() != CancelState.REQUESTED) return false;
+        return isBuyer() || getSelf().getCancelState() != CancelState.REQUESTED;
+    }
+
+    // the buyer signed the cancel payout, which could be published at any time, so the payment must not be sent
+    public boolean isCancelSigned() {
+        return getBuyer().getCancelPayoutTxHex() != null;
+    }
+
+    // only the seller's request creates the cancel payout tx; the buyer discards it on declining, which the seller cannot verify
+    // opening a dispute cannot revoke a cancel payout; a recorded ruling takes precedence
+    private boolean isCancelPayout() {
+        CancelState sellerState = getSeller().getCancelState();
+        boolean hasCancelPayoutTx = sellerState == CancelState.REQUESTED || (isSeller() && sellerState == CancelState.DECLINED);
+        return hasCancelPayoutTx && !isPaymentMarkedSent() && getPaymentSentDate() == 0 && getArbitrationRuling() == null;
+    }
+
+    public boolean isCanceled() {
+        return isPayoutPublished() && isCancelPayout();
+    }
+
     public boolean isPayoutConfirmed() {
         return getPayoutState().ordinal() >= PayoutState.PAYOUT_CONFIRMED.ordinal();
     }
@@ -2989,6 +3176,16 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
 
     public boolean isPayoutFinalized() {
         return getPayoutState().ordinal() >= PayoutState.PAYOUT_FINALIZED.ordinal();
+    }
+
+    // counted from the recorded payout height, which is persisted unlike the payout tx
+    @Nullable
+    public Long getNumPayoutConfirmations() {
+        if (!isPayoutPublished()) return null;
+        if (!isPayoutConfirmed()) return 0L;
+        Long height = xmrConnectionService.getHeight();
+        Long payoutHeight = this.payoutHeight;
+        return height == null || payoutHeight == null ? null : Math.max(1, height - payoutHeight);
     }
 
     /**
@@ -3152,7 +3349,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
 
     @Nullable
     public String getErrorMessage() {
-        return errorMessageProperty.get();
+        return errorMessage;
     }
 
     public boolean isTxChainInvalid() {
@@ -3173,13 +3370,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
     }
 
     public void maybePublishTradeStatistics() {
-        if (shouldPublishTradeStatistics()) {
-
-            // publish after random delay within 24 hours
-            UserThread.runAfterRandomDelay(() -> {
-                if (!isShutDownStarted) doPublishTradeStatistics();
-            }, 0, TradeStatisticsManager.PUBLISH_STATS_RANDOM_DELAY_HOURS * 60 * 60 * 1000, TimeUnit.MILLISECONDS);
-        }
+        if (shouldPublishTradeStatistics()) doPublishTradeStatistics();
     }
 
     public boolean shouldPublishTradeStatistics() {
@@ -3206,7 +3397,9 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
     }
     
     private boolean tradeAmountTransferred() {
-        return isPayoutPublished() && (isPaymentReceived() || (getDisputeResult() != null && getDisputeResult().getWinner() == DisputeResult.Winner.SELLER));
+        if (isPayoutPublished() && isPaymentReceived()) return true;
+        BigInteger arbitratedBuyerGain = getArbitratedBuyerGain();
+        return arbitratedBuyerGain != null && arbitratedBuyerGain.compareTo(getAmount()) >= 0;
     }
 
     private void doPublishTradeStatistics() {
@@ -3231,8 +3424,12 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
     }
 
     private boolean requestConnectionSwitchSynchronous(MoneroRpcConnection sourceConnection) {
+        return requestConnectionSwitchSynchronous(sourceConnection, false);
+    }
+
+    private boolean requestConnectionSwitchSynchronous(MoneroRpcConnection sourceConnection, boolean skipCooldown) {
         boolean wasPolling = isPolling();
-        if (xmrConnectionService.requestConnectionSwitch(sourceConnection, this)) {
+        if (xmrConnectionService.requestConnectionSwitch(sourceConnection, this, skipCooldown)) {
             onConnectionChanged(xmrConnectionService.getConnection(), wasPolling); // change connection on same thread
             return true;
         }
@@ -3380,30 +3577,41 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
 
     private void pollWallet() {
         synchronized (pollLock) {
-            if (pollInProgress) {
-                maybeCloseIdlingWallet();
-                return;
-            }
+            if (pollInProgress) return;
+            pollInProgress = true;
         }
-        doPollWallet();
-        maybeCloseIdlingWallet();
+        try {
+            doPollWallet();
+        } finally {
+            synchronized (pollLock) {
+                pollInProgress = false;
+            }
+            maybeCloseIdlingWallet();
+        }
     }
 
     private void maybeCloseIdlingWallet() {
-        if (isShutDownStarted) return;
-        
+        if (isShutDownStarted || !isArbitrator() || isPayoutFinalized()) return;
+        MoneroWallet sourceWallet = wallet;
+        if (sourceWallet == null) return;
+
         // close arbitrator trade wallet while idling
-        if (isArbitrator()) {
-            ThreadUtils.execute(() -> {
-                if (isIdling() && !isPayoutFinalized()) {
-                    try {
-                        closeWallet();
-                    } catch (Exception e) {
-                        log.warn("Error closing wallet for idling {} {}: {}", getClass().getSimpleName(), getId(), e.getMessage(), e);
-                    }
+        ThreadUtils.execute(() -> {
+            if (!isIdling()) return;
+            synchronized (walletLock) {
+                synchronized (pollLock) {
+                    if (pollInProgress) return;
                 }
-            }, getId());
-        }
+                if (isShutDownStarted || wallet != sourceWallet || !isIdling() || isPayoutFinalized()) return;
+
+                // new polls wait on walletLock until the close finishes
+                try {
+                    closeWallet();
+                } catch (Exception e) {
+                    log.warn("Error closing wallet for idling {} {}: {}", getClass().getSimpleName(), getId(), e.getMessage(), e);
+                }
+            }
+        }, getId());
     }
 
     private void doPollWallet() {
@@ -3486,7 +3694,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
             if (isDepositsUnlocked() || hasUnlockedDeposit) { // arbitrator idles so these may not be the same
 
                 // determine if payout tx expected
-                boolean isPayoutExpected = isPaymentReceivedMessageProcessed() || hasPaymentReceivedMessage() || hasDisputeClosedMessage() || disputeState.ordinal() >= DisputeState.ARBITRATOR_SENT_DISPUTE_CLOSED_MSG.ordinal();
+                boolean isPayoutExpected = isPaymentReceivedMessageProcessed() || hasPaymentReceivedMessage() || hasDisputeClosedMessage() || disputeState.ordinal() >= DisputeState.ARBITRATOR_SENT_DISPUTE_CLOSED_MSG.ordinal() || (isSeller() && isCancelAgreed()) || (isBuyer() && isCancelSigned()) || isCanceled();
 
                 // rescan spent outputs to detect unconfirmed payout tx
                 // TODO: can this be removed after https://github.com/monero-project/monero/pull/10255 in monero-project v0.18.4.5?
@@ -3552,7 +3760,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
             boolean restartWallet = !offlinePoll && HavenoUtils.isNotConnectedToDaemon(e) && Boolean.TRUE.equals(xmrConnectionService.isConnected()) && shouldRestartFromDisconnections();
             if (restartWallet) {
                 log.warn("Restarting wallet for {} {} after frequent disconnections while connected to daemon", getClass().getSimpleName(), getShortId());
-                handleWalletError(e, true, false, sourceConnection, false, true);
+                handleWalletError(e, true, false, sourceConnection, false, true, false);
             } else if (!exceptionFromUpdateWallet) { // skip redundant error handling with update wallet
 
                 // request connection switch on failure until synced and polled, or on sustained disconnection
@@ -3610,6 +3818,7 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
                     if (isWalletBehind()) {
                         long initialSyncTimeoutMs = getInitialSyncTimeoutMs();
                         for (int i = 0; i < MAX_SYNC_ATTEMPTS; i++) {
+                            MoneroRpcConnection syncConnection = xmrConnectionService.getConnection();
                             try {
                                 if (isShutDownStarted) throw new RuntimeException("Aborting wallet sync for " + getClass().getSimpleName() + " " + getShortId() + " because shut down is started");
                                 doSyncWithProgress(logInfoLevel, initialSyncTimeoutMs);
@@ -3619,13 +3828,15 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
                                 String errorMsg = String.format("Error syncing wallet for %s %s on attempt %d/%d: %s", getClass().getSimpleName(), getId(), i + 1, MAX_SYNC_ATTEMPTS, e.getMessage());
                                 if (i < 1) log.info(errorMsg); // don't warn on first error which is common
                                 else log.warn(errorMsg);
-                                handleWalletError(e, false, false, sourceConnection, i + 1);
+                                handleWalletError(e, false, false, syncConnection, i + 1);
                                 if (i == MAX_SYNC_ATTEMPTS - 1) throw e;
                                 initialSyncTimeoutMs = Math.min(XmrWalletBase.SYNC_TIMEOUT_MS, initialSyncTimeoutMs * 2);
                                 HavenoUtils.waitFor(TradeProtocol.REPROCESS_DELAY_MS); // wait before retrying
                             }
                         }
                         saveWalletIfElapsedTime();
+                    } else if (importMultisigHex) {
+                        clearSyncProgress(); // full update reports no sync so status listeners can advance
                     }
                 }
 
@@ -3824,20 +4035,23 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
 
     private void handleWalletError(Throwable t, boolean restartPolling, boolean pollImmediately, MoneroRpcConnection sourceConnection, int numAttempts) {
         boolean requestConnectionSwitch = numAttempts % TradeProtocol.REQUEST_CONNECTION_SWITCH_EVERY_NUM_ATTEMPTS == 0 && !HavenoUtils.isIllegal(t) && xmrConnectionService.isConnected();
-        handleWalletError(t, restartPolling, pollImmediately, sourceConnection, requestConnectionSwitch);
+        handleWalletError(t, restartPolling, pollImmediately, sourceConnection, requestConnectionSwitch, false, true); // bounded retries can exhaust their attempts before the switch cooldown expires
     }
 
     private void handleWalletError(Throwable t, boolean restartPolling, boolean pollImmediately, MoneroRpcConnection sourceConnection, boolean requestConnectionSwitch) {
-        handleWalletError(t, restartPolling, pollImmediately, sourceConnection, requestConnectionSwitch, false);
+        handleWalletError(t, restartPolling, pollImmediately, sourceConnection, requestConnectionSwitch, false, false);
     }
 
-    private void handleWalletError(Throwable t, boolean restartPolling, boolean pollImmediately, MoneroRpcConnection sourceConnection, boolean requestConnectionSwitch, boolean restartWallet) {
+    private void handleWalletError(Throwable t, boolean restartPolling, boolean pollImmediately, MoneroRpcConnection sourceConnection, boolean requestConnectionSwitch, boolean restartWallet, boolean skipCooldown) {
         synchronized (walletLock) {
             boolean doRestartPolling = restartPolling && isPolling();
             if (doRestartPolling) stopPolling();
             try {
+                MoneroRpcConnection walletConnection = wallet == null ? null : wallet.getDaemonConnection();
+                boolean usedSourceConnection = sourceConnection != null && walletConnection != null && StringUtils.equals(sourceConnection.getUri(), walletConnection.getUri()); // a concurrent switch can apply after the source is captured
                 if (HavenoUtils.isUnresponsive(t) || restartWallet) forceCloseWallet(false); // wallet can be stuck a while
-                if (requestConnectionSwitch) requestConnectionSwitchSynchronous(sourceConnection);
+                if (requestConnectionSwitch && (!skipCooldown || usedSourceConnection)) requestConnectionSwitchSynchronous(sourceConnection, skipCooldown);
+                onConnectionChanged(xmrConnectionService.getConnection(), isPolling()); // apply a concurrent switch whose listener waits on walletLock
                 getWallet(); // re-open wallet if necessary
             } finally {
                 if (doRestartPolling) { // restart polling even if reopening fails, so it keeps retrying
@@ -4074,6 +4288,12 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
             getSeller().setPayoutTxFee(splitTxFee);
             getBuyer().setPayoutAmount(getBuyer().getSecurityDeposit().subtract(getBuyer().getPayoutTxFee()).add(getAmount()));
             getSeller().setPayoutAmount(getSeller().getSecurityDeposit().subtract(getSeller().getPayoutTxFee()));
+        } else if (isCancelPayout()) {
+            BigInteger splitTxFee = payoutTx.getFee().divide(BigInteger.valueOf(2));
+            getBuyer().setPayoutTxFee(splitTxFee);
+            getSeller().setPayoutTxFee(splitTxFee);
+            getBuyer().setPayoutAmount(getBuyer().getSecurityDeposit().subtract(getBuyer().getPayoutTxFee()));
+            getSeller().setPayoutAmount(getSeller().getSecurityDeposit().subtract(getSeller().getPayoutTxFee()).add(getAmount()));
         } else {
             DisputeResult disputeResult = getDisputeResult();
             if (disputeResult != null) {
@@ -4095,7 +4315,10 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
 
         // revert payout state if evidenced by the tx (e.g. failed or demoted by reorg); txs without chain state cannot revert
         PayoutState evidencedPayoutState = getPayoutState(payoutTx);
-        if (evidencedPayoutState != null && evidencedPayoutState != getPayoutState()) setPayoutState(evidencedPayoutState);
+        if (evidencedPayoutState != null && evidencedPayoutState != getPayoutState()) {
+            if (evidencedPayoutState.ordinal() < PayoutState.PAYOUT_CONFIRMED.ordinal()) payoutHeight = null; // resume pool checks for a demoted or failed payout, persisted with the state
+            setPayoutState(evidencedPayoutState);
+        }
     }
 
     /**
@@ -4145,6 +4368,8 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
                 log.info("Done sending updated PaymentReceivedMessages on payout error for {} {}", getClass().getSimpleName(), getId());
             }, (errorMessage) -> {
                 log.warn("Error sending updated PaymentReceivedMessages on payout error for {} {}: {}", getClass().getSimpleName(), getId(), errorMessage);
+                setErrorMessage(errorMessage);
+                requestPersistence();
             });
             return true;
         }
@@ -4488,10 +4713,10 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
             // freeze outputs until spent
             xmrWalletService.freezeOutputs(getSelf().getReserveTxKeyImages());
 
-            // release unused offer inputs; failed-trade restoration reconciles after restoring ownership
+            // release offer inputs not spent by the deposit tx; failed-trade restoration reconciles after restoring ownership
             if (this instanceof MakerTrade && processModel.getTradeManager().hasOpenTrade(this)) {
                 try {
-                    xmrWalletService.fixReservedOutputs();
+                    xmrWalletService.fixReservedOutputs(offer.getOfferPayload().getReserveTxKeyImages());
                 } catch (Exception e) {
                     log.warn("Error updating reserved outputs after publishing deposits for trade {}", getId(), e);
                 }
@@ -4527,6 +4752,8 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
         protobuf.Trade.Builder builder = protobuf.Trade.newBuilder()
                 .setOffer(offer.toProtoMessage())
                 .setTakeOfferDate(takeOfferDate)
+                .setPaymentSentDate(paymentSentDate)
+                .setPaymentReceivedDate(paymentReceivedDate)
                 .setProcessModel(processModel.toProtoMessage())
                 .setAmount(amount)
                 .setPrice(price)
@@ -4537,7 +4764,11 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
                 .setLockTime(lockTime)
                 .setStartTime(startTime)
                 .setUid(uid)
-                .setIsCompleted(isCompleted);
+                .setIsCompleted(isCompleted)
+                .setCompletedRevision(completedRevision)
+                .setTradeStatisticsPublishTime(tradeStatisticsPublishTime)
+                .setTradeStatisticsPublished(tradeStatisticsPublished)
+                .setTakerSignAgeVerified(takerSignAgeVerified);
 
         synchronized (getChatMessages()) {
             builder.addAllChatMessage(getChatMessages().stream()
@@ -4563,6 +4794,8 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
 
     public static Trade fromProto(Trade trade, protobuf.Trade proto, CoreProtoResolver coreProtoResolver) {
         trade.setTakeOfferDate(proto.getTakeOfferDate());
+        trade.paymentSentDate = proto.getPaymentSentDate();
+        trade.paymentReceivedDate = proto.getPaymentReceivedDate();
         trade.setState(State.fromProto(proto.getState()));
         trade.setPayoutState(PayoutState.fromProto(proto.getPayoutState()));
         trade.setDisputeState(DisputeState.fromProto(proto.getDisputeState()));
@@ -4580,8 +4813,12 @@ public abstract class Trade extends XmrWalletBase implements Tradable, Model, Xm
         trade.setLockTime(proto.getLockTime());
         trade.setStartTime(proto.getStartTime());
         trade.setCounterCurrencyExtraData(ProtoUtil.stringOrNullFromProto(proto.getCounterCurrencyExtraData()));
-        trade.setCompleted(proto.getIsCompleted());
-        trade.payoutHeight = proto.getPayoutHeight() == 0 ? null : proto.getPayoutHeight();
+        trade.isCompleted = proto.getIsCompleted();
+        trade.completedRevision = proto.getCompletedRevision();
+        trade.tradeStatisticsPublishTime = proto.getTradeStatisticsPublishTime();
+        trade.tradeStatisticsPublished = proto.getTradeStatisticsPublished();
+        trade.takerSignAgeVerified = proto.getTakerSignAgeVerified();
+        trade.payoutHeight = proto.getPayoutHeight() == 0 || !trade.isPayoutConfirmed() ? null : proto.getPayoutHeight(); // drop a height stored without a confirmed payout, e.g. after a reorg, so pool checks resume
 
         trade.chatMessages.addAll(proto.getChatMessageList().stream()
                 .map(ChatMessage::fromPayloadProto)

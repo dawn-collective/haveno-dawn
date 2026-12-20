@@ -43,6 +43,7 @@ import haveno.network.p2p.network.Connection;
 import haveno.network.p2p.network.ConnectionListener;
 import haveno.network.p2p.network.MessageListener;
 import haveno.network.p2p.network.NetworkNode;
+import haveno.network.p2p.network.OutboundConnection;
 import haveno.network.p2p.peers.BroadcastHandler;
 import haveno.network.p2p.peers.Broadcaster;
 import haveno.network.p2p.peers.getdata.messages.GetDataRequest;
@@ -74,6 +75,8 @@ import haveno.network.p2p.storage.persistence.ProtectedDataStoreService;
 import haveno.network.p2p.storage.persistence.RemovedPayloadsService;
 import haveno.network.p2p.storage.persistence.ResourceDataStoreService;
 import haveno.network.p2p.storage.persistence.SequenceNumberMap;
+import haveno.network.utils.EventThrottler;
+import haveno.network.utils.LeakyBucket;
 import java.security.KeyPair;
 import java.security.PublicKey;
 import java.time.Clock;
@@ -141,6 +144,9 @@ public class P2PDataStorage implements MessageListener, ConnectionListener, Pers
     private final Set<AppendOnlyDataStoreListener> appendOnlyDataStoreListeners = new CopyOnWriteArraySet<>();
     private final RemovedPayloadsService removedPayloadsService;
     private final Clock clock;
+    // append only payloads are kept forever, so new ones from broadcasts are admitted at a bounded rate
+    private final LeakyBucket newPayloadAdmission = new LeakyBucket(5, 500, 0);
+    private final EventThrottler admissionLogThrottler = new EventThrottler(10, TimeUnit.SECONDS);
 
     /// The maximum number of items that must exist in the SequenceNumberMap before it is scheduled for a purge
     /// which removes entries after PURGE_AGE_DAYS.
@@ -461,16 +467,7 @@ public class P2PDataStorage implements MessageListener, ConnectionListener, Pers
         List<T> lowPrioItems = filteredItems.stream()
                 .filter(item -> item.getGetDataResponsePriority() == GetDataResponsePriority.LOW)
                 .filter(item -> !(asPayload.apply(item) instanceof DateSortedTruncatablePayload))
-                .filter(item -> {
-                    if (exceededSizeLimit.get()) {
-                        return false;
-                    }
-                    if (totalSize.addAndGet(item.toProtoMessage().getSerializedSize()) > limit) {
-                        exceededSizeLimit.set(true);
-                        return false;
-                    }
-                    return true;
-                })
+                .filter(item -> fitsIntoSizeLimit(item, limit, totalSize, exceededSizeLimit))
                 .collect(Collectors.toList());
         resultItems.addAll(lowPrioItems);
         log.info("Number of items with GetDataResponsePriority.LOW and !DateSortedTruncatablePayload: {}. Exceeded size limit: {}", lowPrioItems.size(), exceededSizeLimit.get());
@@ -482,16 +479,7 @@ public class P2PDataStorage implements MessageListener, ConnectionListener, Pers
             List<T> dateSortedItems = filteredItems.stream()
                     .filter(item -> item.getGetDataResponsePriority() == GetDataResponsePriority.LOW)
                     .filter(item -> asPayload.apply(item) instanceof DateSortedTruncatablePayload)
-                    .filter(item -> {
-                        if (exceededSizeLimit.get()) {
-                            return false;
-                        }
-                        if (totalSize.addAndGet(item.toProtoMessage().getSerializedSize()) > limit) {
-                            exceededSizeLimit.set(true);
-                            return false;
-                        }
-                        return true;
-                    })
+                    .filter(item -> fitsIntoSizeLimit(item, limit, totalSize, exceededSizeLimit))
                     .sorted(Comparator.comparing(item -> ((DateSortedTruncatablePayload) asPayload.apply(item)).getDate()))
                     .collect(Collectors.toList());
             if (!dateSortedItems.isEmpty()) {
@@ -533,6 +521,23 @@ public class P2PDataStorage implements MessageListener, ConnectionListener, Pers
         log.info("Number of items with GetDataResponsePriority.HIGH: {}", highPrioItems.size());
         log.info("Number of result items we send to requester: {}", resultItems.size());
         return new HashSet<>(resultItems);
+    }
+
+    // an item which alone is above the limit is left out without ending the response, else no requester ever gets past it
+    private static boolean fitsIntoSizeLimit(NetworkPayload item, long limit, AtomicLong totalSize, AtomicBoolean exceededSizeLimit) {
+        if (exceededSizeLimit.get()) {
+            return false;
+        }
+        int size = item.toProtoMessage().getSerializedSize();
+        if (size > limit) {
+            log.warn("Leaving an item of {} bytes out of the GetDataResponse as it is above the size limit of {} bytes", size, limit);
+            return false;
+        }
+        if (totalSize.addAndGet(size) > limit) {
+            exceededSizeLimit.set(true);
+            return false;
+        }
+        return true;
     }
 
     public Collection<PersistableNetworkPayload> getPersistableNetworkPayloadCollection() {
@@ -598,7 +603,7 @@ public class P2PDataStorage implements MessageListener, ConnectionListener, Pers
             if (e instanceof ProcessOncePersistableNetworkPayload) {
                 if (bootstrapped) {
                     // re-request after reconnect: apply missed items and notify listeners
-                    if (addPersistableNetworkPayload(e, sender, false, false, false)) numAdded.incrementAndGet();
+                    if (addPersistableNetworkPayload(e, sender, false, false, false, null)) numAdded.incrementAndGet();
                 } else {
                     // startup: apply new items via optimized path, paging through truncated responses until complete.
                     // The first response is the bulk load applied quietly; later deltas notify listeners so gaps
@@ -607,7 +612,7 @@ public class P2PDataStorage implements MessageListener, ConnectionListener, Pers
                 }
             } else {
                 // We don't broadcast here as we are only connected to the seed node and would be pointless
-                if (addPersistableNetworkPayload(e, sender, false, false, false)) numAdded.incrementAndGet();
+                if (addPersistableNetworkPayload(e, sender, false, false, false, null)) numAdded.incrementAndGet();
             }
         });
         log.info("Processing {} persistableNetworkPayloads took {} ms.",
@@ -680,7 +685,7 @@ public class P2PDataStorage implements MessageListener, ConnectionListener, Pers
                     refreshTTL((RefreshOfferMessage) networkEnvelope, peersNodeAddress);
                 } else if (networkEnvelope instanceof AddPersistableNetworkPayloadMessage) {
                     addPersistableNetworkPayload(((AddPersistableNetworkPayloadMessage) networkEnvelope).getPersistableNetworkPayload(),
-                            peersNodeAddress, true, false, true);
+                            peersNodeAddress, true, false, true, null);
                 }
             });
         }
@@ -697,6 +702,10 @@ public class P2PDataStorage implements MessageListener, ConnectionListener, Pers
     @Override
     public void onDisconnect(CloseConnectionReason closeConnectionReason, Connection connection) {
         if (closeConnectionReason.isIntended)
+            return;
+
+        // only the address of an outbound connection is known to be the peer's; an inbound peer only claims one
+        if (!(connection instanceof OutboundConnection))
             return;
 
         if (!connection.getPeersNodeAddressOptional().isPresent())
@@ -753,15 +762,27 @@ public class P2PDataStorage implements MessageListener, ConnectionListener, Pers
                                                 @Nullable NodeAddress sender,
                                                 boolean allowBroadcast,
                                                 boolean allowReBroadcast) {
+        return addPersistableNetworkPayload(payload, sender, allowBroadcast, allowReBroadcast, null);
+    }
+
+    /**
+     * Same as above, with a listener notified whether enough peers received the broadcast.
+     */
+    public boolean addPersistableNetworkPayload(PersistableNetworkPayload payload,
+                                                @Nullable NodeAddress sender,
+                                                boolean allowBroadcast,
+                                                boolean allowReBroadcast,
+                                                @Nullable BroadcastHandler.Listener listener) {
         return addPersistableNetworkPayload(
-                payload, sender, allowBroadcast, allowReBroadcast, false);
+                payload, sender, allowBroadcast, allowReBroadcast, false, listener);
     }
 
     private boolean addPersistableNetworkPayload(PersistableNetworkPayload payload,
                                                  @Nullable NodeAddress sender,
                                                  boolean allowBroadcast,
                                                  boolean reBroadcast,
-                                                 boolean checkDate) {
+                                                 boolean checkDate,
+                                                 @Nullable BroadcastHandler.Listener listener) {
         log.debug("addPersistableNetworkPayload payload={}", payload);
 
         // Payload hash size does not match expectation for that type of message.
@@ -787,6 +808,11 @@ public class P2PDataStorage implements MessageListener, ConnectionListener, Pers
             return false;
         }
 
+        if (checkDate && !payloadHashAlreadyInStore && newPayloadAdmission.isSpamming(1)) {
+            if (!admissionLogThrottler.onEvent().throttled) log.warn("Ignoring new {} from the network because the admission rate is exceeded", payload.getClass().getSimpleName());
+            return false;
+        }
+
         // Add the payload and publish the state update to the appendOnlyDataStoreListeners
         boolean wasAdded = false;
         if (!payloadHashAlreadyInStore) {
@@ -799,7 +825,7 @@ public class P2PDataStorage implements MessageListener, ConnectionListener, Pers
         // Broadcast if requested. reBroadcast also re-sends payloads already in our store (how republishing
         // own data heals gaps); the receive path uses reBroadcast=false, so duplicates never re-broadcast.
         if (allowBroadcast && (wasAdded || reBroadcast))
-            broadcaster.broadcast(new AddPersistableNetworkPayloadMessage(payload), sender);
+            broadcaster.broadcast(new AddPersistableNetworkPayloadMessage(payload), sender, listener);
 
         return true;
     }

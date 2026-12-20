@@ -24,8 +24,6 @@ import java.util.function.Function;
 import com.jfoenix.controls.JFXTabPane;
 import haveno.common.UserThread;
 import haveno.common.util.MathUtils;
-import haveno.common.util.Tuple2;
-import haveno.common.util.Tuple3;
 import haveno.core.locale.CurrencyUtil;
 import haveno.core.locale.Res;
 import haveno.core.monetary.Price;
@@ -45,12 +43,12 @@ import haveno.desktop.components.AutoTooltipToggleButton;
 import haveno.desktop.components.AutocompleteComboBox;
 import haveno.desktop.components.ColoredDecimalPlacesWithZerosText;
 import static haveno.desktop.main.market.trades.TradesChartsViewModel.MAX_TICKS;
+import haveno.desktop.main.market.trades.charts.CandleData;
 import haveno.desktop.main.market.trades.charts.price.CandleStickChart;
 import haveno.desktop.main.market.trades.charts.volume.VolumeChart;
+import haveno.desktop.util.Accessibility;
 import haveno.desktop.util.CurrencyListItem;
 import haveno.desktop.util.DisplayUtils;
-import static haveno.desktop.util.FormBuilder.addTopLabelAutocompleteComboBox;
-import static haveno.desktop.util.FormBuilder.getTopLabelWithVBox;
 import haveno.desktop.util.GUIUtil;
 import java.text.DecimalFormat;
 import java.util.ArrayList;
@@ -59,7 +57,11 @@ import java.util.Date;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
+import javafx.beans.property.DoubleProperty;
+import javafx.beans.property.ObjectProperty;
 import javafx.beans.property.ReadOnlyObjectWrapper;
+import javafx.beans.property.SimpleDoubleProperty;
+import javafx.beans.property.SimpleObjectProperty;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.beans.property.StringProperty;
 import javafx.beans.value.ChangeListener;
@@ -99,7 +101,6 @@ import org.jetbrains.annotations.NotNull;
 
 @FxmlView
 public class TradesChartsView extends ActivatableViewAndModel<VBox, TradesChartsViewModel> {
-    private static final int SHOW_ALL = 0;
 
     static class CurrencyStringConverter extends StringConverter<CurrencyListItem> {
         private final ComboBox<CurrencyListItem> comboBox;
@@ -162,10 +163,12 @@ public class TradesChartsView extends ActivatableViewAndModel<VBox, TradesCharts
     private Subscription currencySelectionSubscriber;
 
     private final StringProperty priceColumnLabel = new SimpleStringProperty();
-    private NumberAxis priceAxisX, priceAxisY, volumeAxisY, volumeAxisX, volumeInUsdAxisX;
+    private NumberAxis priceAxisX, priceAxisY, volumeAxisY, volumeAxisX, volumeInUsdAxisX, volumeInUsdAxisY;
     private XYChart.Series<Number, Number> priceSeries;
     private final XYChart.Series<Number, Number> volumeSeries = new XYChart.Series<>();
     private final XYChart.Series<Number, Number> volumeInUsdSeries = new XYChart.Series<>();
+    private final ObjectProperty<CandleData> hoveredCandle = new SimpleObjectProperty<>();
+    private final DoubleProperty hoverTooltipWidth = new SimpleDoubleProperty();
     private double priceAxisYWidth;
     private double volumeAxisYWidth;
 
@@ -221,10 +224,7 @@ public class TradesChartsView extends ActivatableViewAndModel<VBox, TradesCharts
             priceAxisYWidth = (double) newValue;
             layoutChart();
         });
-        volumeAxisYWidthListener = (observable, oldValue, newValue) -> UserThread.execute(() -> {
-            volumeAxisYWidth = (double) newValue;
-            layoutChart();
-        });
+        volumeAxisYWidthListener = (observable, oldValue, newValue) -> UserThread.execute(this::alignWithShownVolumeChart);
         tradeStatisticsByCurrencyListener = c -> UserThread.execute(() -> {
             nrOfTradeStatisticsLabel.setText(Res.get("market.trades.nrOfTrades", model.tradeStatisticsByCurrency.size()));
             fillList();
@@ -284,10 +284,7 @@ public class TradesChartsView extends ActivatableViewAndModel<VBox, TradesCharts
         currencyComboBox.setAutocompleteItems(model.getCurrencyListItems());
         currencyComboBox.setVisibleRowCount(10);
 
-        if (model.showAllTradeCurrenciesProperty.get())
-            currencyComboBox.getSelectionModel().select(SHOW_ALL);
-        else if (model.getSelectedCurrencyListItem().isPresent())
-            currencyComboBox.getSelectionModel().select(model.getSelectedCurrencyListItem().get());
+        model.getSelectedCurrencyListItem().ifPresent(item -> currencyComboBox.getSelectionModel().select(item));
         currencyComboBox.getEditor().setText(new CurrencyStringConverter(currencyComboBox).toString(currencyComboBox.getSelectionModel().getSelectedItem()));
 
         currencyComboBox.setOnChangeConfirmed(e -> UserThread.execute(() -> {
@@ -305,6 +302,7 @@ public class TradesChartsView extends ActivatableViewAndModel<VBox, TradesCharts
         toggleGroup.selectedToggleProperty().addListener(timeUnitChangeListener);
         priceAxisY.widthProperty().addListener(priceAxisYWidthListener);
         volumeAxisY.widthProperty().addListener(volumeAxisYWidthListener);
+        volumeInUsdAxisY.widthProperty().addListener(volumeAxisYWidthListener);
         model.tradeStatisticsByCurrency.addListener(tradeStatisticsByCurrencyListener);
 
         priceAxisY.labelProperty().bind(priceColumnLabel);
@@ -349,6 +347,7 @@ public class TradesChartsView extends ActivatableViewAndModel<VBox, TradesCharts
         toggleGroup.selectedToggleProperty().removeListener(timeUnitChangeListener);
         priceAxisY.widthProperty().removeListener(priceAxisYWidthListener);
         volumeAxisY.widthProperty().removeListener(volumeAxisYWidthListener);
+        volumeInUsdAxisY.widthProperty().removeListener(volumeAxisYWidthListener);
         model.tradeStatisticsByCurrency.removeListener(tradeStatisticsByCurrencyListener);
 
         priceAxisY.labelProperty().unbind();
@@ -378,6 +377,16 @@ public class TradesChartsView extends ActivatableViewAndModel<VBox, TradesCharts
         volumeChart.setManaged(!showUsd);
         volumeInUsdChart.setVisible(showUsd);
         volumeInUsdChart.setManaged(showUsd);
+        alignWithShownVolumeChart();
+    }
+
+    // the plots align by the y axes of the price chart and the shown volume chart, once that one has its width
+    private void alignWithShownVolumeChart() {
+        double width = (volumeInUsdChart.isVisible() ? volumeInUsdAxisY : volumeAxisY).getWidth();
+        if (width > 0) {
+            volumeAxisYWidth = width;
+            layoutChart();
+        }
     }
 
     // Build a comparator from the current sort order on the user thread; the background sort uses
@@ -543,7 +552,7 @@ public class TradesChartsView extends ActivatableViewAndModel<VBox, TradesCharts
             public Number fromString(String string) {
                 return null;
             }
-        });
+        }, hoveredCandle, hoverTooltipWidth);
         priceChart.setId("price-chart");
         priceChart.setMinHeight(188);
         priceChart.setPrefHeight(188);
@@ -561,21 +570,20 @@ public class TradesChartsView extends ActivatableViewAndModel<VBox, TradesCharts
         AnchorPane.setRightAnchor(priceChart, 10d);
 
         priceChartPane.getChildren().add(priceChart);
-        priceChart.setTooltipOverlayPane(root);
 
         volumeAxisX = new NumberAxis(0, MAX_TICKS + 1, 1);
         volumeAxisY = new NumberAxis();
         volumeChart = getVolumeChart(volumeAxisX, volumeAxisY, volumeSeries, "XMR");
 
         volumeInUsdAxisX = new NumberAxis(0, MAX_TICKS + 1, 1);
-        NumberAxis volumeInUsdAxisY = new NumberAxis();
+        volumeInUsdAxisY = new NumberAxis();
         volumeInUsdChart = getVolumeChart(volumeInUsdAxisX, volumeInUsdAxisY, volumeInUsdSeries, "USD");
         volumeInUsdChart.setVisible(false);
         volumeInUsdChart.setManaged(false);
 
         showVolumeAsUsdToggleButton = new AutoTooltipSlideToggleButton();
         showVolumeAsUsdToggleButton.setText(Res.get("market.trades.showVolumeInUSD"));
-        showVolumeAsUsdToggleButton.setPadding(new Insets(-15, 0, 0, 10));
+        VBox.setMargin(showVolumeAsUsdToggleButton, new Insets(0, 0, 0, 10));
 
         VBox vBox = new VBox();
         AnchorPane.setTopAnchor(vBox, 15d);
@@ -587,8 +595,6 @@ public class TradesChartsView extends ActivatableViewAndModel<VBox, TradesCharts
         volumeChartPane = new AnchorPane();
         volumeChartPane.getStyleClass().add("chart-pane");
         volumeChartPane.getChildren().add(vBox);
-        volumeChart.setTooltipOverlayPane(volumeChartPane);
-        volumeInUsdChart.setTooltipOverlayPane(volumeChartPane);
     }
 
     private VolumeChart getVolumeChart(NumberAxis axisX,
@@ -630,7 +636,7 @@ public class TradesChartsView extends ActivatableViewAndModel<VBox, TradesCharts
                 return null;
             }
         };
-        VolumeChart volumeChart = new VolumeChart(axisX, axisY, xmrStringConverter);
+        VolumeChart volumeChart = new VolumeChart(axisX, axisY, xmrStringConverter, hoveredCandle, hoverTooltipWidth);
         volumeChart.setId("volume-chart");
         volumeChart.setData(FXCollections.observableArrayList(List.of(series)));
         volumeChart.setMinHeight(138);
@@ -642,6 +648,7 @@ public class TradesChartsView extends ActivatableViewAndModel<VBox, TradesCharts
     }
 
     private void updateChartData() {
+        hoveredCandle.set(null);
         volumeSeries.getData().setAll(model.volumeItems);
         volumeInUsdSeries.getData().setAll(model.volumeInUsdItems);
 
@@ -663,7 +670,7 @@ public class TradesChartsView extends ActivatableViewAndModel<VBox, TradesCharts
                 priceChart.setPadding(new Insets(0, 0, 0, volumeAxisYWidth - priceAxisYWidth));
                 volumeChart.setPadding(new Insets(0, 0, 0, 0));
                 volumeInUsdChart.setPadding(new Insets(0, 0, 0, 0));
-            } else if (volumeAxisYWidth < priceAxisYWidth) {
+            } else {
                 priceChart.setPadding(new Insets(0, 0, 0, 0));
                 volumeChart.setPadding(new Insets(0, 0, 0, priceAxisYWidth - volumeAxisYWidth));
                 volumeInUsdChart.setPadding(new Insets(0, 0, 0, priceAxisYWidth - volumeAxisYWidth));
@@ -732,12 +739,13 @@ public class TradesChartsView extends ActivatableViewAndModel<VBox, TradesCharts
 
     private HBox getToolBox() {
 
-        final Tuple3<VBox, Label, AutocompleteComboBox<CurrencyListItem>> currencyComboBoxTuple = addTopLabelAutocompleteComboBox(
-                Res.get("shared.currency"));
-        currencyComboBox = currencyComboBoxTuple.third;
+        currencyComboBox = new AutocompleteComboBox<>();
         currencyComboBox.setCellFactory(GUIUtil.getCurrencyListItemCellFactory(Res.get("shared.trade"),
                 Res.get("shared.trades")));
-        currencyComboBox.getStyleClass().add("input-with-border");
+        currencyComboBox.setFitToValue(80);
+        currencyComboBox.getStyleClass().addAll("input-with-border", "filter-pill");
+        currencyComboBox.setEditorGraphic(GUIUtil::getCurrencyPillGraphic);
+        Accessibility.setHelp(currencyComboBox, Res.get("shared.currency"));
 
         Pane spacer = new Pane();
         HBox.setHgrow(spacer, Priority.ALWAYS);
@@ -755,12 +763,10 @@ public class TradesChartsView extends ActivatableViewAndModel<VBox, TradesCharts
         toggleBox.setAlignment(Pos.CENTER_LEFT);
         toggleBox.getChildren().addAll(year, month, week, day, hour, minute10);
 
-        final Tuple2<Label, VBox> topLabelWithVBox = getTopLabelWithVBox(Res.get("shared.interval"), toggleBox);
-
         HBox hBox = new HBox();
         hBox.setSpacing(0);
         hBox.setAlignment(Pos.CENTER_LEFT);
-        hBox.getChildren().addAll(currencyComboBoxTuple.first, spacer, topLabelWithVBox.second);
+        hBox.getChildren().addAll(currencyComboBox, spacer, toggleBox);
         return hBox;
     }
 

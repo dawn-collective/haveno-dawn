@@ -81,6 +81,15 @@ public class ProcessInitTradeRequest extends TradeTask {
                     failed(e.getMessage());
                     return;
                 }
+
+                // require a signed payment account from the taker if the offer demands it
+                if (offer.requiresSignedTaker()) {
+                    byte[] witnessHash = request.getAccountAgeWitnessHash();
+                    if (witnessHash == null || !processModel.getAccountAgeWitnessService().isPeersSignedWitness(witnessHash, request.getTakerPubKeyRing().getSignaturePubKey())) {
+                        throw new RuntimeException("Offer can only be taken with a payment account signed by an arbitrator or by a peer at least 30 days ago");
+                    }
+                    trade.setTakerSignAgeVerified(true);
+                }
             }
 
             // handle request as arbitrator

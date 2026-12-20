@@ -18,11 +18,9 @@
 package haveno.desktop.main.overlays.windows;
 
 import de.jensd.fx.glyphs.materialdesignicons.MaterialDesignIcon;
-import haveno.desktop.components.ExternalHyperlink;
-import haveno.desktop.components.HyperlinkWithIcon;
+import haveno.common.app.DawnConfig;
 import haveno.desktop.main.overlays.Overlay;
-import haveno.desktop.util.FormBuilder;
-import haveno.desktop.util.GUIUtil;
+import haveno.desktop.main.overlays.popups.PopupManager;
 import javafx.geometry.HPos;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
@@ -43,7 +41,9 @@ import javax.annotation.Nullable;
  */
 public abstract class HeroInfoWindow<T extends HeroInfoWindow<T>> extends Overlay<T> {
 
-    protected static final String MATRIX_URL = "https://matrix.to/#/#haveno:monero.social";
+    protected Label headerTitle;
+
+    protected static final String SUPPORT_URL = DawnConfig.SUPPORT;
 
     // accent style classes; the window accent is set via addContent, per-row accents via createFeatureRow
     protected static final String ACCENT_PRIMARY = "hero-accent-primary";
@@ -63,15 +63,26 @@ public abstract class HeroInfoWindow<T extends HeroInfoWindow<T>> extends Overla
     }
 
     @Override
-    protected void onShow() {
-        display();
+    public String toString() {
+        // distinguish hero windows in popup deduplication, since their headline and message fields are unset
+        return getClass().getSimpleName() + ": " + super.toString();
     }
 
-    // the lone close button is the primary action; windows using an action button hide it
+    @Override
+    protected void onShow() {
+        PopupManager.queueForDisplay(this);
+    }
+
+    @Override
+    protected void onHidden() {
+        PopupManager.onHidden(this);
+    }
+
+    // the lone close button is the primary action
     @Override
     protected void addButtons() {
         super.addButtons();
-        if (closeButton != null) {
+        if (closeButton != null && actionButton == null) {
             closeButton.getStyleClass().remove("compact-button");
             closeButton.getStyleClass().add("action-button");
         }
@@ -95,6 +106,7 @@ public abstract class HeroInfoWindow<T extends HeroInfoWindow<T>> extends Overla
         iconBox.setMaxWidth(50);
 
         Label title = new Label(titleText);
+        headerTitle = title;
         title.getStyleClass().add("hero-header-title");
         title.setWrapText(true);
 
@@ -129,38 +141,24 @@ public abstract class HeroInfoWindow<T extends HeroInfoWindow<T>> extends Overla
                                     String bodyText,
                                     @Nullable String linkText,
                                     @Nullable String linkUrl) {
+        return createFeatureRow(createIcon(icon, "1.65em", "hero-feature-icon"),
+                accentClass, titleText, bodyText, linkText, linkUrl);
+    }
+
+    protected HBox createFeatureRow(Node icon, String accentClass, String titleText, String bodyText) {
+        return createFeatureRow(icon, accentClass, titleText, bodyText, null, null);
+    }
+
+    protected HBox createFeatureRow(Node icon,
+                                    String accentClass,
+                                    String titleText,
+                                    String bodyText,
+                                    @Nullable String linkText,
+                                    @Nullable String linkUrl) {
         double textWidth = width - WINDOW_HORIZONTAL_PADDING - FEATURE_HORIZONTAL_PADDING
                 - FEATURE_ICON_BOX_WIDTH - FEATURE_TEXT_GAP;
 
-        StackPane iconBox = new StackPane(createIcon(icon, "1.65em", "hero-feature-icon"));
-        iconBox.getStyleClass().addAll("hero-feature-icon-box", accentClass);
-
-        Label title = new Label(titleText);
-        title.getStyleClass().add("hero-feature-title");
-        title.setWrapText(true);
-        title.setPrefWidth(textWidth);
-
-        Label body = new Label(bodyText);
-        body.getStyleClass().add("hero-feature-body");
-        body.setWrapText(true);
-        body.setPrefWidth(textWidth);
-
-        VBox textBox = new VBox(3, title, body);
-        textBox.setMinHeight(Region.USE_PREF_SIZE);
-        HBox.setHgrow(textBox, Priority.ALWAYS);
-
-        if (linkText != null) {
-            HyperlinkWithIcon link = new ExternalHyperlink(linkText);
-            link.setOnAction(e -> GUIUtil.openWebPage(linkUrl));
-            textBox.getChildren().add(link);
-        }
-
-        HBox row = new HBox(FEATURE_TEXT_GAP, iconBox, textBox);
-        row.getStyleClass().add("hero-feature-row");
-        row.setAlignment(Pos.TOP_LEFT);
-        row.setFillHeight(false);
-        row.setMinHeight(Region.USE_PREF_SIZE);
-        return row;
+        return HeroWindowComponents.featureRow(icon, accentClass, titleText, bodyText, linkText, linkUrl, textWidth);
     }
 
     protected Region createSeparator() {
@@ -170,9 +168,6 @@ public abstract class HeroInfoWindow<T extends HeroInfoWindow<T>> extends Overla
     }
 
     protected static Text createIcon(MaterialDesignIcon icon, String size, String styleClass) {
-        Text textIcon = FormBuilder.getIcon(icon, size);
-        textIcon.getStyleClass().add(styleClass);
-        textIcon.setMouseTransparent(true);
-        return textIcon;
+        return HeroWindowComponents.icon(icon, size, styleClass);
     }
 }

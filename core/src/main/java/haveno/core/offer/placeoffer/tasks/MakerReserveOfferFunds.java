@@ -110,7 +110,7 @@ public class MakerReserveOfferFunds extends Task<PlaceOfferModel> {
                                 //if (true) throw new RuntimeException("Pretend error");
                                 reserveTx = model.getXmrWalletService().createReserveTx(openOffer, penaltyFee, makerFee, sendAmount, securityDeposit, returnAddress, openOffer.isReserveExactAmount(), preferredSubaddressIndex);
                             } catch (IllegalStateException e) {
-                                log.warn("Illegal state creating reserve tx, offerId={}, error={}", openOffer.getShortId(), i + 1, e.getMessage());
+                                log.warn("Illegal state creating reserve tx, offerId={}, error={}", openOffer.getShortId(), e.getMessage());
                                 throw e;
                             } catch (Exception e) {
                                 log.warn("Error creating reserve tx, offerId={}, attempt={}/{}, error={}", openOffer.getShortId(), i + 1, TradeProtocol.MAX_ATTEMPTS, e.getMessage());
@@ -158,9 +158,7 @@ public class MakerReserveOfferFunds extends Task<PlaceOfferModel> {
                     for (OpenOffer clone : model.getOpenOfferManager().getOpenOfferGroup(model.getOpenOffer().getGroupId())) {
                         XmrAddressEntry cloneFundingEntry = model.getXmrWalletService().getAddressEntry(clone.getId(), XmrAddressEntry.Context.OFFER_FUNDING).orElse(null);
                         if (cloneFundingEntry != null && !inputSubaddressIndices.contains(cloneFundingEntry.getSubaddressIndex())) {
-                            if (inputSubaddressIndices.contains(cloneFundingEntry.getSubaddressIndex())) {
-                                model.getXmrWalletService().swapAddressEntryToAvailable(offer.getId(), XmrAddressEntry.Context.OFFER_FUNDING);
-                            }
+                            model.getXmrWalletService().swapAddressEntryToAvailable(clone.getId(), XmrAddressEntry.Context.OFFER_FUNDING);
                         }
                     }
                 }

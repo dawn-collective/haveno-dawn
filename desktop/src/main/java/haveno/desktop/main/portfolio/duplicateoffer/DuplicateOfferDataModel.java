@@ -30,7 +30,6 @@ import haveno.core.offer.OpenOffer;
 import haveno.core.offer.OpenOfferManager;
 import haveno.core.payment.PaymentAccount;
 import haveno.core.provider.price.PriceFeedService;
-import haveno.core.trade.statistics.TradeStatisticsManager;
 import haveno.core.user.Preferences;
 import haveno.core.user.User;
 import haveno.core.util.FormattingUtils;
@@ -57,7 +56,6 @@ class DuplicateOfferDataModel extends MutableOfferDataModel {
                        PriceFeedService priceFeedService,
                        AccountAgeWitnessService accountAgeWitnessService,
                        @Named(FormattingUtils.BTC_FORMATTER_KEY) CoinFormatter btcFormatter,
-                       TradeStatisticsManager tradeStatisticsManager,
                        Navigation navigation) {
 
         super(createOfferService,
@@ -70,7 +68,6 @@ class DuplicateOfferDataModel extends MutableOfferDataModel {
                 priceFeedService,
                 accountAgeWitnessService,
                 btcFormatter,
-                tradeStatisticsManager,
                 navigation);
     }
 
@@ -82,9 +79,10 @@ class DuplicateOfferDataModel extends MutableOfferDataModel {
         if (account != null) {
             this.paymentAccount = account;
         }
+        // price first so the amounts round against the offer price instead of the raw market price
+        setPrice(offer.getPrice());
         setMinAmount(offer.getMinAmount());
         setAmount(offer.getAmount());
-        setPrice(offer.getPrice());
         setVolume(offer.getVolume());
         setUseMarketBasedPrice(offer.isUseMarketBasedPrice());
         if (offer.isUseMarketBasedPrice()) {
@@ -92,7 +90,8 @@ class DuplicateOfferDataModel extends MutableOfferDataModel {
         }
         setPrivateOffer(offer.isPrivateOffer());
         setBuyerAsTakerWithoutDeposit(offer.hasBuyerAsTakerWithoutDeposit());
-        setSecurityDepositPct(getSecurityAsPercent(offer));
+        setRequireSignedTaker(offer.requiresSignedTaker());
+        setSecurityDepositPct(offer.getSellerSecurityDepositPct());
         setExtraInfo(offer.getOfferExtraInfo());
 
         OpenOffer openOffer = openOfferManager.getOpenOffer(offer.getId()).orElse(null);

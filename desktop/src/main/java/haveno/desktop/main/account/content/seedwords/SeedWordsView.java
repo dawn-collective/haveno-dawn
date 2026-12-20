@@ -56,7 +56,6 @@ import static haveno.desktop.util.FormBuilder.addTopLabelTextArea;
 import static haveno.desktop.util.FormBuilder.addTopLabelWithVBox;
 import haveno.desktop.util.GUIUtil;
 import haveno.desktop.util.Layout;
-import java.math.BigInteger;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
@@ -173,13 +172,7 @@ public class SeedWordsView extends ActivatableView<GridPane, Void> {
                 () -> !seedWordsValid.get() || !seedWordsEdited.get() || !restoreHeightInputTextField.validationResultProperty().get().isValid,
                 seedWordsValid, seedWordsEdited, restoreHeightInputTextField.validationResultProperty()));
 
-        restoreButton.setOnAction(e -> {
-            new Popup().information(Res.get("account.seed.restore.info"))
-                    .closeButtonText(Res.get("shared.cancel"))
-                    .actionButtonText(Res.get("account.seed.restore.ok"))
-                    .onAction(this::onRestore)
-                    .show();
-        });
+        restoreButton.setOnAction(e -> onRestore());
 
         seedWordsTextArea.getStyleClass().remove("validation-error");
 
@@ -201,21 +194,8 @@ public class SeedWordsView extends ActivatableView<GridPane, Void> {
         if (xmrWalletService.isWalletEncrypted()) {
             askForPassword();
         } else {
-            String key = "showSeedWordsWarning";
-            if (DontShowAgainLookup.showAgain(key)) {
-                new Popup().warning(Res.get("account.seed.warn.noPw.msg"))
-                        .actionButtonText(Res.get("account.seed.warn.noPw.yes"))
-                        .onAction(() -> {
-                            DontShowAgainLookup.dontShowAgain(key, true);
-                            initSeedWords(xmrWalletService.getSeed());
-                            showSeedScreen();
-                        })
-                        .closeButtonText(Res.get("shared.no"))
-                        .show();
-            } else {
-                initSeedWords(xmrWalletService.getSeed());
-                showSeedScreen();
-            }
+            initSeedWords(xmrWalletService.getSeed());
+            showSeedScreen();
         }
     }
 
@@ -316,28 +296,7 @@ public class SeedWordsView extends ActivatableView<GridPane, Void> {
             new Popup().warning(Res.get("seed.restore.height.invalid")).show();
             return;
         }
-        BigInteger balance = xmrWalletService.getBalance();
-        if (balance != null && balance.compareTo(BigInteger.ZERO) > 0) {
-            new Popup().warning(Res.get("seed.warn.walletNotEmpty.msg"))
-                    .actionButtonText(Res.get("seed.warn.walletNotEmpty.restore"))
-                    .onAction(() -> confirmRestoreHeight(restoreHeight, restoreDate))
-                    .closeButtonText(Res.get("seed.warn.walletNotEmpty.emptyWallet"))
-                    .show();
-        } else {
-            confirmRestoreHeight(restoreHeight, restoreDate);
-        }
-    }
-
-    private void confirmRestoreHeight(Long restoreHeight, LocalDate restoreDate) {
-        if (restoreHeight == null && restoreDate == null) {
-            new Popup().information(Res.get("seed.warn.emptyRestoreHeight"))
-                    .closeButtonText(Res.get("shared.no"))
-                    .actionButtonText(Res.get("shared.yes"))
-                    .onAction(() -> doRestore(null, null))
-                    .show();
-        } else {
-            doRestore(restoreHeight, restoreDate);
-        }
+        doRestore(restoreHeight, restoreDate);
     }
 
     // Parse the restore height, or null if blank or a date was entered.

@@ -23,7 +23,6 @@ import com.google.inject.name.Named;
 
 import haveno.common.UserThread;
 import haveno.common.handlers.ErrorMessageHandler;
-import haveno.common.util.MathUtils;
 import haveno.common.util.Utilities;
 import haveno.core.account.witness.AccountAgeWitnessService;
 import haveno.core.locale.CurrencyUtil;
@@ -33,14 +32,14 @@ import haveno.core.monetary.Volume;
 import haveno.core.offer.CreateOfferService;
 import haveno.core.offer.Offer;
 import haveno.core.offer.OfferDirection;
+import haveno.core.offer.OfferRestrictions;
 import haveno.core.offer.OfferUtil;
+import haveno.core.offer.OpenOffer;
 import haveno.core.offer.OpenOfferManager;
 import haveno.core.payment.PaymentAccount;
 import haveno.core.provider.price.PriceFeedService;
 import haveno.core.trade.HavenoUtils;
 import haveno.core.trade.handlers.TransactionResultHandler;
-import haveno.core.trade.statistics.TradeStatistics3;
-import haveno.core.trade.statistics.TradeStatisticsManager;
 import haveno.core.user.Preferences;
 import haveno.core.user.User;
 import haveno.core.util.FormattingUtils;
@@ -54,16 +53,12 @@ import haveno.desktop.Navigation;
 import haveno.desktop.util.GUIUtil;
 import haveno.network.p2p.P2PService;
 import java.math.BigInteger;
-import java.util.Comparator;
 import static java.util.Comparator.comparing;
-import java.util.Date;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
-import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import javafx.beans.property.BooleanProperty;
 import javafx.beans.property.DoubleProperty;
@@ -84,6 +79,10 @@ import lombok.Getter;
 import org.jetbrains.annotations.NotNull;
 
 public abstract class MutableOfferDataModel extends OfferDataModel {
+    public enum PaymentAmountConflict {
+        NONE, TRADE, OFFER
+    }
+
     protected final CreateOfferService createOfferService;
     protected final OpenOfferManager openOfferManager;
     private final XmrWalletService xmrWalletService;
@@ -114,6 +113,7 @@ public abstract class MutableOfferDataModel extends OfferDataModel {
     // Whether the offer is passphrase protected (private). A no-deposit offer is a subset of this.
     protected final BooleanProperty isPrivateOffer = new SimpleBooleanProperty();
     protected final BooleanProperty buyerAsTakerWithoutDeposit = new SimpleBooleanProperty();
+    protected final BooleanProperty requireSignedTaker = new SimpleBooleanProperty();
 
     protected final ObservableList<PaymentAccount> paymentAccounts = FXCollections.observableArrayList();
 
@@ -123,7 +123,6 @@ public abstract class MutableOfferDataModel extends OfferDataModel {
     @Getter
     private boolean marketPriceAvailable;
     protected boolean allowAmountUpdate = true;
-    private final TradeStatisticsManager tradeStatisticsManager;
 
     private final Predicate<ObjectProperty<BigInteger>> isNonZeroAmount = (c) -> c.get() != null && c.get().compareTo(BigInteger.ZERO) != 0;
     private final Predicate<ObjectProperty<Price>> isNonZeroPrice = (p) -> p.get() != null && !p.get().isZero();
@@ -149,7 +148,6 @@ public abstract class MutableOfferDataModel extends OfferDataModel {
                                  PriceFeedService priceFeedService,
                                  AccountAgeWitnessService accountAgeWitnessService,
                                  @Named(FormattingUtils.BTC_FORMATTER_KEY) CoinFormatter btcFormatter,
-                                 TradeStatisticsManager tradeStatisticsManager,
                                  Navigation navigation) {
         super(xmrWalletService, openOfferManager, offerUtil);
 
@@ -163,7 +161,6 @@ public abstract class MutableOfferDataModel extends OfferDataModel {
         this.accountAgeWitnessService = accountAgeWitnessService;
         this.btcFormatter = btcFormatter;
         this.navigation = navigation;
-        this.tradeStatisticsManager = tradeStatisticsManager;
 
         offerId = OfferUtil.getRandomOfferId();
         shortOfferId = Utilities.getShortId(offerId);
@@ -171,7 +168,7 @@ public abstract class MutableOfferDataModel extends OfferDataModel {
         reserveExactAmount = preferences.getSplitOfferOutput();
 
         useMarketBasedPrice.set(preferences.isUsePercentageBasedPrice());
-        securityDepositPct.set(Restrictions.getMinSecurityDepositPct());
+        securityDepositPct.set(Restrictions.getDefaultSecurityDepositPct());
 
         paymentAccountsChangeListener = change -> fillPaymentAccounts();
     }
@@ -252,7 +249,6 @@ public abstract class MutableOfferDataModel extends OfferDataModel {
         calculateVolume();
         calculateTotalToPay();
         updateBalances();
-        setSuggestedSecurityDeposit(getPaymentAccount());
 
         return true;
     }
@@ -310,6 +306,7 @@ public abstract class MutableOfferDataModel extends OfferDataModel {
                 paymentAccount,
                 isPrivateOffer.get() || buyerAsTakerWithoutDeposit.get(), // no-deposit offers are always private
                 buyerAsTakerWithoutDeposit.get(),
+                requireSignedTaker.get() && canRequireSignedTaker(),
                 extraInfo.get());
     }
 
@@ -324,59 +321,31 @@ public abstract class MutableOfferDataModel extends OfferDataModel {
                 errorMessageHandler);
     }
 
+    public PaymentAmountConflict getPaymentAmountConflict(Offer offer, Volume paymentVolume) {
+        if (paymentVolume == null) return PaymentAmountConflict.NONE;
+        if (HavenoUtils.tradeManager.hasAmbiguousPayment(offer, paymentVolume)) return PaymentAmountConflict.TRADE;
+        for (OpenOffer openOffer : openOfferManager.getOpenOffers()) {
+            if (!openOffer.isPending() && !openOffer.isAvailable() && !openOffer.isReserved()) continue;
+            if (openOffer.getId().equals(offer.getId())) continue;
+            Offer other = openOffer.getOffer();
+            if (other.getDirection() != offer.getDirection()) continue;
+            if (!other.getCounterCurrencyCode().equals(offer.getCounterCurrencyCode())) continue;
+            if (!other.getMakerPaymentAccountId().equals(offer.getMakerPaymentAccountId())) continue;
+            Volume otherVolume = other.getVolume();
+            if (otherVolume != null && otherVolume.getValue() == paymentVolume.getValue()) return PaymentAmountConflict.OFFER;
+        }
+        return PaymentAmountConflict.NONE;
+    }
+
     void onPaymentAccountSelected(PaymentAccount paymentAccount) {
         if (paymentAccount != null && !this.paymentAccount.equals(paymentAccount)) {
             preferences.setSelectedPaymentAccountForCreateOffer(paymentAccount);
             this.paymentAccount = paymentAccount;
 
             setTradeCurrencyFromPaymentAccount(paymentAccount);
-            setSuggestedSecurityDeposit(getPaymentAccount());
 
             if (amount.get() != null && this.allowAmountUpdate)
                 this.amount.set(amount.get().min(getMaxTradeLimit()));
-        }
-    }
-
-    private void setSuggestedSecurityDeposit(PaymentAccount paymentAccount) {
-        var minSecurityDeposit = Restrictions.getMinSecurityDepositPct();
-        try {
-            if (getTradeCurrency() == null) {
-                setSecurityDepositPct(minSecurityDeposit);
-                return;
-            }
-            // Get average historic prices over for the prior trade period equaling the lock time
-            var blocksRange = Restrictions.getLockTime(paymentAccount.getPaymentMethod().isBlockchain());
-            var startDate = new Date(System.currentTimeMillis() - blocksRange * 10L * 60000);
-            List<TradeStatistics3> sortedRangeData;
-            synchronized (tradeStatisticsManager.getObservableTradeStatisticsList()) {
-                sortedRangeData = tradeStatisticsManager.getObservableTradeStatisticsList().stream()
-                        .filter(e -> e.getCurrency().equals(getTradeCurrency().getCode()))
-                        .filter(e -> e.getDate().compareTo(startDate) >= 0)
-                        .sorted(Comparator.comparing(TradeStatistics3::getDate))
-                        .collect(Collectors.toList());
-            }
-            var movingAverage = new MathUtils.MovingAverage(10, 0.2);
-            double[] extremes = {Double.MAX_VALUE, Double.MIN_VALUE};
-            sortedRangeData.forEach(e -> {
-                var price = e.getTradePrice().getValue();
-                movingAverage.next(price).ifPresent(val -> {
-                    if (val < extremes[0]) extremes[0] = val;
-                    if (val > extremes[1]) extremes[1] = val;
-                });
-            });
-            var min = extremes[0];
-            var max = extremes[1];
-            if (min == 0d || max == 0d) {
-                setSecurityDepositPct(minSecurityDeposit);
-                return;
-            }
-            // Suggested deposit is double the trade range over the previous lock time period, bounded by min/max deposit
-            var suggestedSecurityDeposit =
-                    Math.min(2 * (max - min) / max, Restrictions.getMaxSecurityDepositPct());
-            securityDepositPct.set(Math.max(suggestedSecurityDeposit, minSecurityDeposit));
-        } catch (Throwable t) {
-            log.error(t.toString());
-            securityDepositPct.set(minSecurityDeposit);
         }
     }
 
@@ -469,6 +438,15 @@ public abstract class MutableOfferDataModel extends OfferDataModel {
 
     protected void setBuyerAsTakerWithoutDeposit(boolean buyerAsTakerWithoutDeposit) {
         this.buyerAsTakerWithoutDeposit.set(buyerAsTakerWithoutDeposit);
+    }
+
+    protected void setRequireSignedTaker(boolean requireSignedTaker) {
+        this.requireSignedTaker.set(requireSignedTaker);
+    }
+
+    // the option only applies while selling XMR for a payment method with chargeback risk
+    boolean canRequireSignedTaker() {
+        return paymentAccount != null && OfferRestrictions.canRequireSignedTaker(direction, paymentAccount.getPaymentMethod(), tradeCurrencyCode.get());
     }
 
     public ObservableList<PaymentAccount> getPaymentAccounts() {
@@ -651,6 +629,10 @@ public abstract class MutableOfferDataModel extends OfferDataModel {
         return buyerAsTakerWithoutDeposit;
     }
 
+    public ReadOnlyBooleanProperty getRequireSignedTaker() {
+        return requireSignedTaker;
+    }
+
     public ReadOnlyStringProperty getTradeCurrencyCode() {
         return tradeCurrencyCode;
     }
@@ -671,7 +653,7 @@ public abstract class MutableOfferDataModel extends OfferDataModel {
         return useMarketBasedPrice;
     }
 
-    ReadOnlyDoubleProperty getSecurityDepositPct() {
+    public ReadOnlyDoubleProperty getSecurityDepositPct() {
         return securityDepositPct;
     }
 
@@ -684,14 +666,6 @@ public abstract class MutableOfferDataModel extends OfferDataModel {
 
     protected BigInteger getBoundedSecurityDeposit(BigInteger value) {
         return Restrictions.getMinSecurityDeposit().max(value);
-    }
-
-    protected double getSecurityAsPercent(Offer offer) {
-        BigInteger offerSellerSecurityDeposit = getBoundedSecurityDeposit(offer.getMaxSellerSecurityDeposit());
-        double offerSellerSecurityDepositAsPercent = CoinUtil.getAsPercentPerXmr(offerSellerSecurityDeposit,
-                offer.getAmount());
-        return Math.min(offerSellerSecurityDepositAsPercent,
-                Restrictions.getMaxSecurityDepositPct());
     }
 
     ReadOnlyObjectProperty<BigInteger> totalToPayAsProperty() {

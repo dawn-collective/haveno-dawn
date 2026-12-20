@@ -56,6 +56,7 @@ import haveno.core.alert.AlertManager;
 import haveno.core.alert.PrivateNotificationManager;
 import haveno.core.alert.PrivateNotificationPayload;
 import haveno.core.api.CoreContext;
+import haveno.core.api.CoreNotificationService;
 import haveno.core.api.XmrConnectionService;
 import haveno.core.api.XmrConnectionService.XmrConnectionFallbackType;
 import haveno.core.api.XmrLocalNode;
@@ -77,7 +78,6 @@ import haveno.core.user.User;
 import haveno.core.util.FormattingUtils;
 import haveno.core.util.coin.CoinFormatter;
 import haveno.core.xmr.setup.WalletsSetup;
-import haveno.core.xmr.wallet.WalletsManager;
 import haveno.core.xmr.wallet.XmrWalletService;
 import haveno.network.Socks5ProxyProvider;
 import haveno.network.p2p.NodeAddress;
@@ -122,7 +122,6 @@ public class HavenoSetup {
     private final DomainInitialisation domainInitialisation;
     private final P2PNetworkSetup p2PNetworkSetup;
     private final WalletAppSetup walletAppSetup;
-    private final WalletsManager walletsManager;
     private final WalletsSetup walletsSetup;
     private final XmrConnectionService xmrConnectionService;
     @Getter
@@ -143,6 +142,7 @@ public class HavenoSetup {
     private final TorSetup torSetup;
     private final CoinFormatter formatter;
     private final AppStartupState appStartupState;
+    private final CoreNotificationService notificationService;
     private final MediationManager mediationManager;
     private final RefundManager refundManager;
     private final ArbitrationManager arbitrationManager;
@@ -224,7 +224,6 @@ public class HavenoSetup {
     public HavenoSetup(DomainInitialisation domainInitialisation,
                        P2PNetworkSetup p2PNetworkSetup,
                        WalletAppSetup walletAppSetup,
-                       WalletsManager walletsManager,
                        WalletsSetup walletsSetup,
                        XmrConnectionService xmrConnectionService,
                        XmrWalletService xmrWalletService,
@@ -242,6 +241,7 @@ public class HavenoSetup {
                        TorSetup torSetup,
                        @Named(FormattingUtils.BTC_FORMATTER_KEY) CoinFormatter formatter,
                        AppStartupState appStartupState,
+                       CoreNotificationService notificationService,
                        Socks5ProxyProvider socks5ProxyProvider,
                        MediationManager mediationManager,
                        RefundManager refundManager,
@@ -249,7 +249,6 @@ public class HavenoSetup {
         this.domainInitialisation = domainInitialisation;
         this.p2PNetworkSetup = p2PNetworkSetup;
         this.walletAppSetup = walletAppSetup;
-        this.walletsManager = walletsManager;
         this.walletsSetup = walletsSetup;
         this.xmrConnectionService = xmrConnectionService;
         this.xmrWalletService = xmrWalletService;
@@ -267,12 +266,18 @@ public class HavenoSetup {
         this.torSetup = torSetup;
         this.formatter = formatter;
         this.appStartupState = appStartupState;
+        this.notificationService = notificationService;
         this.mediationManager = mediationManager;
         this.refundManager = refundManager;
         this.arbitrationManager = arbitrationManager;
 
         HavenoUtils.havenoSetup = this;
         HavenoUtils.preferences = preferences;
+
+        // notify api clients of applicable alerts, registered before p2p startup
+        alertManager.alertMessageProperty().addListener((observable, oldValue, newValue) -> {
+            if (newValue != null && newValue.isApplicable(preferences)) notificationService.sendAlertNotification(newValue);
+        });
     }
 
     ///////////////////////////////////////////////////////////////////////////////////////////
@@ -361,10 +366,10 @@ public class HavenoSetup {
     ///////////////////////////////////////////////////////////////////////////////////////////
 
     private void maybeShowTac(Runnable nextStep) {
-        if (!preferences.isTacAcceptedV190() && !DevEnv.isDevMode()) {
+        if (preferences.getTacAcceptedVersion() != Version.TAC_VERSION && !DevEnv.isDevMode()) {
             if (displayTacHandler != null)
                 displayTacHandler.accept(() -> {
-                    preferences.setTacAcceptedV190(true);
+                    preferences.setTacAcceptedVersion(Version.TAC_VERSION);
                     nextStep.run();
                 });
         } else {
@@ -626,7 +631,7 @@ public class HavenoSetup {
         if (user.getPaymentAccountsAsObservable() == null) return;
         String key = "remindPasswordAndBackup";
         user.getPaymentAccountsAsObservable().addListener((ListChangeListener<PaymentAccount>) change -> {
-            if (!walletsManager.areWalletsEncrypted() && !user.isPaymentAccountImport() && preferences.showAgain(key) && change.next() && change.wasAdded() &&
+            if (!user.isPaymentAccountImport() && preferences.showAgain(key) && change.next() && change.wasAdded() &&
                     displaySecurityRecommendationHandler != null)
                 displaySecurityRecommendationHandler.accept(key);
         });
@@ -689,7 +694,7 @@ public class HavenoSetup {
     }
 
     private void maybeShowTorAddressUpgradeInformation() {
-        if (Config.baseCurrencyNetwork().isTestnet() ||
+        if (Config.baseCurrencyNetwork().isLocal() ||
                 Utils.isV3Address(Objects.requireNonNull(p2PService.getNetworkNode().getNodeAddress()).getHostName())) {
             return;
         }

@@ -25,30 +25,29 @@ import haveno.common.util.Tuple4;
 import haveno.core.locale.Res;
 import haveno.core.payment.PaymentAccount;
 import haveno.core.payment.PaymentAccountUtil;
-import haveno.core.payment.payload.AmazonGiftCardAccountPayload;
 import haveno.core.payment.payload.AssetAccountPayload;
 import haveno.core.payment.payload.BankAccountPayload;
-import haveno.core.payment.payload.BlikAccountPayload;
-import haveno.core.payment.payload.PayByMailAccountPayload;
-import haveno.core.payment.payload.CashDepositAccountPayload;
-import haveno.core.payment.payload.F2FAccountPayload;
-import haveno.core.payment.payload.HalCashAccountPayload;
-import haveno.core.payment.payload.MoneyGramAccountPayload;
+import haveno.core.payment.payload.MbWayAccountPayload;
 import haveno.core.payment.payload.PaymentAccountPayload;
 import haveno.core.payment.payload.SepaAccountPayload;
 import haveno.core.payment.payload.SepaInstantAccountPayload;
-import haveno.core.payment.payload.USPostalMoneyOrderAccountPayload;
-import haveno.core.payment.payload.WesternUnionAccountPayload;
+import haveno.core.payment.payload.ZelleAccountPayload;
 import haveno.core.trade.Contract;
 import haveno.core.trade.Trade;
 import haveno.core.user.DontShowAgainLookup;
-import haveno.core.util.VolumeUtil;
+import haveno.desktop.main.overlays.windows.PaymentInstructionsWindow;
+import haveno.desktop.main.overlays.windows.PaymentConfirmationWindow;
 import haveno.desktop.components.BusyAnimation;
 import haveno.desktop.components.InfoTextField;
 import haveno.desktop.components.TextFieldWithCopyIcon;
 import haveno.desktop.components.indicator.TxConfidenceIndicator;
+import haveno.desktop.components.paymentmethods.MbWayForm;
+import haveno.desktop.components.paymentmethods.SepaForm;
+import haveno.desktop.components.paymentmethods.SepaInstantForm;
+import haveno.desktop.components.paymentmethods.ZelleForm;
 import haveno.desktop.main.overlays.popups.Popup;
 import haveno.desktop.main.portfolio.pendingtrades.PendingTradesViewModel;
+import haveno.desktop.main.portfolio.pendingtrades.TradeFormPane;
 import haveno.desktop.main.portfolio.pendingtrades.steps.TradeStepView;
 import javafx.beans.value.ChangeListener;
 import javafx.geometry.Insets;
@@ -65,14 +64,10 @@ import org.fxmisc.easybind.Subscription;
 import javax.annotation.Nullable;
 import java.util.Optional;
 
-import static haveno.desktop.util.FormBuilder.addButtonBusyAnimationLabelAfterGroup;
 import static haveno.desktop.util.FormBuilder.addCompactTopLabelTextFieldWithCopyIcon;
-import static haveno.desktop.util.FormBuilder.addTitledGroupBg;
-import static haveno.desktop.util.FormBuilder.addTopLabelTextFieldWithCopyIcon;
 import static haveno.desktop.util.FormBuilder.getTopLabelWithVBox;
 import static haveno.desktop.util.Layout.COMPACT_FIRST_ROW_AND_GROUP_DISTANCE_WITHOUT_SEPARATOR;
 import static haveno.desktop.util.Layout.FLOATING_LABEL_DISTANCE;
-import static haveno.desktop.util.Layout.GROUP_DISTANCE_WITHOUT_SEPARATOR;
 
 public class SellerStep3View extends TradeStepView {
 
@@ -110,7 +105,7 @@ public class SellerStep3View extends TradeStepView {
             if (trade.isPaymentSent() && !trade.isPaymentReceived()) {
                 busyAnimation.stop();
                 setTradeStatus("");
-                showPopup();
+                maybeShowPaymentReminder();
             } else if (trade.isPaymentReceived()) {
                 if (trade.isCompleted()) {
                     if (!trade.isPayoutPublished()) log.warn("Payout is expected to be published for {} {} state {}", trade.getClass().getSimpleName(), trade.getId(), trade.getState());
@@ -181,15 +176,15 @@ public class SellerStep3View extends TradeStepView {
     protected void addContent() {
         gridPane.getColumnConstraints().get(1).setHgrow(Priority.ALWAYS);
 
-        addTradeInfoBlock();
-
-        addTitledGroupBg(gridPane, ++gridRow, 3,
-                Res.get("portfolio.pending.step3_seller.confirmPaymentReceipt"), GROUP_DISTANCE_WITHOUT_SEPARATOR);
-
-        TextFieldWithCopyIcon field = addTopLabelTextFieldWithCopyIcon(gridPane, gridRow,
-                Res.get("portfolio.pending.step3_seller.amountToReceive"),
-                model.getFiatVolume(), COMPACT_FIRST_ROW_AND_GROUP_DISTANCE_WITHOUT_SEPARATOR).second;
-        field.setCopyWithoutCurrencyPostFix(true);
+        addHeading(Res.get("portfolio.pending.tradeView.receiveAmount", model.getFiatVolume()));
+        infoLabel = new Label(getInfoText());
+        infoLabel.setWrapText(true);
+        infoLabel.getStyleClass().add("trade-body");
+        infoLabel.setMaxWidth(640);
+        gridPane.add(infoLabel, 0, ++gridRow, 2, 1);
+        gridPane.add(createAmountPanel(Res.get("portfolio.pending.step3_seller.amountToReceive")), 0, ++gridRow, 2, 1);
+        TradeFormPane details = new TradeFormPane();
+        int detailsRow = 0;
 
         String myPaymentDetails = "";
         String peersPaymentDetails = "";
@@ -197,9 +192,10 @@ public class SellerStep3View extends TradeStepView {
         String peersTitle = "";
         String currencyName = getCurrencyName(trade);
         Contract contract = trade.getContract();
+        PaymentAccountPayload peersPaymentAccountPayload = null;
         if (contract != null) {
             PaymentAccountPayload myPaymentAccountPayload = trade.getSeller().getPaymentAccountPayload();
-            PaymentAccountPayload peersPaymentAccountPayload = trade.getBuyer().getPaymentAccountPayload();
+            peersPaymentAccountPayload = trade.getBuyer().getPaymentAccountPayload();
 
             myPaymentDetails = PaymentAccountUtil.findPaymentAccount(myPaymentAccountPayload, model.getUser())
                     .map(PaymentAccount::getAccountName)
@@ -213,11 +209,8 @@ public class SellerStep3View extends TradeStepView {
                 myTitle = Res.get("portfolio.pending.step3_seller.yourAddress", currencyName);
                 peersTitle = Res.get("portfolio.pending.step3_seller.buyersAddress", currencyName);
             } else {
-                if (myPaymentDetails.isEmpty()) {
-                    // Not expected
-                    myPaymentDetails = myPaymentAccountPayload != null ?
-                            myPaymentAccountPayload.getPaymentDetails() : "NA";
-                }
+                String recordedDetails = myPaymentAccountPayload != null ? myPaymentAccountPayload.getPaymentDetails() : Res.get("shared.na");
+                myPaymentDetails = myPaymentDetails.isEmpty() ? recordedDetails : myPaymentDetails + " · " + recordedDetails;
                 peersPaymentDetails = peersPaymentAccountPayload != null ?
                         peersPaymentAccountPayload.getPaymentDetails() : "NA";
                 myTitle = Res.get("portfolio.pending.step3_seller.yourAccount");
@@ -244,41 +237,66 @@ public class SellerStep3View extends TradeStepView {
             hBox.setSpacing(10);
             hBox.getChildren().addAll(vBox, assetTxConfidenceIndicator);
 
-            GridPane.setRowIndex(hBox, gridRow);
+            GridPane.setRowIndex(hBox, detailsRow);
             GridPane.setColumnIndex(hBox, 1);
             GridPane.setMargin(hBox, new Insets(COMPACT_FIRST_ROW_AND_GROUP_DISTANCE_WITHOUT_SEPARATOR + FLOATING_LABEL_DISTANCE,
                     0,
                     0,
                     0));
-            gridPane.getChildren().add(hBox);
+            details.getChildren().add(hBox);
         }
 
-        TextFieldWithCopyIcon myPaymentDetailsTextField = addCompactTopLabelTextFieldWithCopyIcon(gridPane, ++gridRow,
-                0, myTitle, myPaymentDetails).second;
-        myPaymentDetailsTextField.setMouseTransparent(false);
-        myPaymentDetailsTextField.setTooltip(new Tooltip(myPaymentDetails));
+        if (model.isBlockChainMethod()) {
+            TextFieldWithCopyIcon myPaymentDetailsTextField = addCompactTopLabelTextFieldWithCopyIcon(details, ++detailsRow,
+                    0, myTitle, myPaymentDetails).second;
+            myPaymentDetailsTextField.setMouseTransparent(false);
+            myPaymentDetailsTextField.setTooltip(new Tooltip(myPaymentDetails));
+        } else {
+            Label detailsTitle = new Label(Res.get("portfolio.pending.tradeView.buyersDetails"));
+            detailsTitle.setWrapText(true);
+            detailsTitle.getStyleClass().add("trade-section-heading");
+            gridPane.add(detailsTitle, 0, ++gridRow, 2, 1);
+        }
 
-        TextFieldWithCopyIcon peersPaymentDetailsTextField = addCompactTopLabelTextFieldWithCopyIcon(gridPane, gridRow,
-                1, peersTitle, peersPaymentDetails).second;
-        peersPaymentDetailsTextField.setMouseTransparent(false);
-        peersPaymentDetailsTextField.setTooltip(new Tooltip(peersPaymentDetails));
+        // reuse identity-only forms; special methods retain their complete account details
+        if (peersPaymentAccountPayload instanceof ZelleAccountPayload) {
+            detailsRow = ZelleForm.addFormForBuyer(details, detailsRow, peersPaymentAccountPayload);
+        } else if (peersPaymentAccountPayload instanceof MbWayAccountPayload) {
+            detailsRow = MbWayForm.addFormForBuyer(details, detailsRow, peersPaymentAccountPayload);
+        } else if (peersPaymentAccountPayload instanceof SepaAccountPayload) {
+            detailsRow = SepaForm.addFormForBuyer(details, detailsRow, peersPaymentAccountPayload);
+        } else if (peersPaymentAccountPayload instanceof SepaInstantAccountPayload) {
+            detailsRow = SepaInstantForm.addFormForBuyer(details, detailsRow, peersPaymentAccountPayload);
+        } else {
+            TextFieldWithCopyIcon peersPaymentDetailsTextField = addCompactTopLabelTextFieldWithCopyIcon(details, ++detailsRow,
+                    0, peersTitle, peersPaymentDetails).second;
+            peersPaymentDetailsTextField.setMouseTransparent(false);
+            peersPaymentDetailsTextField.setTooltip(new Tooltip(peersPaymentDetails));
+        }
 
         String counterCurrencyTxId = trade.getCounterCurrencyTxId();
         String counterCurrencyExtraData = trade.getCounterCurrencyExtraData();
         if (counterCurrencyTxId != null && !counterCurrencyTxId.isEmpty() &&
                 counterCurrencyExtraData != null && !counterCurrencyExtraData.isEmpty()) {
-            TextFieldWithCopyIcon txHashTextField = addCompactTopLabelTextFieldWithCopyIcon(gridPane, ++gridRow,
+            TextFieldWithCopyIcon txHashTextField = addCompactTopLabelTextFieldWithCopyIcon(details, ++detailsRow,
                     0, Res.get("portfolio.pending.step3_seller.xmrTxHash"), counterCurrencyTxId).second;
             txHashTextField.setMouseTransparent(false);
-            txHashTextField.setTooltip(new Tooltip(myPaymentDetails));
+            txHashTextField.setTooltip(new Tooltip(counterCurrencyTxId));
 
-            TextFieldWithCopyIcon txKeyDetailsTextField = addCompactTopLabelTextFieldWithCopyIcon(gridPane, gridRow,
+            TextFieldWithCopyIcon txKeyDetailsTextField = addCompactTopLabelTextFieldWithCopyIcon(details, detailsRow,
                     1, Res.get("portfolio.pending.step3_seller.xmrTxKey"), counterCurrencyExtraData).second;
             txKeyDetailsTextField.setMouseTransparent(false);
-            txKeyDetailsTextField.setTooltip(new Tooltip(peersPaymentDetails));
+            txKeyDetailsTextField.setTooltip(new Tooltip(counterCurrencyExtraData));
         }
 
-        Tuple4<Button, BusyAnimation, Label, HBox> tuple = addButtonBusyAnimationLabelAfterGroup(gridPane, ++gridRow,
+        details.finish(model.isBlockChainMethod());
+        gridPane.add(details, 0, ++gridRow, 2, 1);
+        if (!model.isBlockChainMethod())
+            gridPane.add(createAccountSummary(Res.getWithCol("portfolio.pending.tradeView.receivingTo"), myPaymentDetails), 0, ++gridRow, 2, 1);
+        VBox offerExtraInfo = createOfferExtraInfoField();
+        if (offerExtraInfo != null) gridPane.add(offerExtraInfo, 0, ++gridRow, 2, 1);
+
+        Tuple4<Button, BusyAnimation, Label, HBox> tuple = addConfirmationButton(gridPane, ++gridRow,
                 Res.get("portfolio.pending.step3_seller.confirmReceipt"));
 
         HBox hBox = tuple.fourth;
@@ -304,9 +322,9 @@ public class SellerStep3View extends TradeStepView {
     protected String getInfoText() {
         String currencyName = getCurrencyName(trade);
         if (model.isBlockChainMethod()) {
-            return Res.get("portfolio.pending.step3_seller.buyerStartedPayment", Res.get("portfolio.pending.step3_seller.buyerStartedPayment.crypto", currencyName));
+            return Res.get("portfolio.pending.tradeView.receiptInfo", currencyName, Res.get("portfolio.pending.step3_seller.buyerStartedPayment.crypto", currencyName));
         } else {
-            return Res.get("portfolio.pending.step3_seller.buyerStartedPayment", Res.get("portfolio.pending.step3_seller.buyerStartedPayment.traditional", currencyName));
+            return Res.get("portfolio.pending.tradeView.receiptInfo", currencyName, Res.get("portfolio.pending.step3_seller.buyerStartedPayment.traditional", currencyName));
         }
     }
 
@@ -316,12 +334,9 @@ public class SellerStep3View extends TradeStepView {
 
     @Override
     protected String getFirstHalfOverWarnText() {
-        String substitute = model.isBlockChainMethod() ?
-                Res.get("portfolio.pending.step3_seller.warn.part1a", getCurrencyName(trade)) :
-                Res.get("portfolio.pending.step3_seller.warn.part1b");
-        return Res.get("portfolio.pending.step3_seller.warn.part2", substitute);
-
-
+        return Res.get("portfolio.pending.tradeView.receiptHalf", Res.get(model.isBlockChainMethod() ?
+                "portfolio.pending.step3_seller.buyerStartedPayment.crypto" :
+                "portfolio.pending.step3_seller.buyerStartedPayment.traditional", getCurrencyName(trade)));
     }
 
     ///////////////////////////////////////////////////////////////////////////////////////////
@@ -330,7 +345,7 @@ public class SellerStep3View extends TradeStepView {
 
     @Override
     protected String getPeriodOverWarnText() {
-        return Res.get("portfolio.pending.step3_seller.openForDispute");
+        return Res.get("portfolio.pending.tradeView.receiptExpired");
     }
 
     @Override
@@ -354,26 +369,9 @@ public class SellerStep3View extends TradeStepView {
         if (model.dataModel.isReadyForTxBroadcast()) {
             String key = "confirmPaymentReceived";
             if (!DevEnv.isDevMode() && DontShowAgainLookup.showAgain(key)) {
-                PaymentAccountPayload paymentAccountPayload = model.dataModel.getSellersPaymentAccountPayload();
-                String message = Res.get("portfolio.pending.step3_seller.onPaymentReceived.part1", getCurrencyName(trade));
-                if (!(paymentAccountPayload instanceof AssetAccountPayload)) {
-                    Optional<String> optionalHolderName = getOptionalHolderName();
-                    if (optionalHolderName.isPresent()) {
-                        message += Res.get("portfolio.pending.step3_seller.onPaymentReceived.name", optionalHolderName.get());
-                    }
-                }
-
-                message += Res.get("portfolio.pending.step3_seller.onPaymentReceived.note");
-                if (model.dataModel.isSignWitnessTrade()) {
-                    message += Res.get("portfolio.pending.step3_seller.onPaymentReceived.signer");
-                }
-                new Popup()
-                        .headLine(Res.get("portfolio.pending.step3_seller.onPaymentReceived.confirm.headline"))
-                        .confirmation(message)
-                        .width(700)
-                        .actionButtonText(Res.get("portfolio.pending.step3_seller.onPaymentReceived.confirm.yes"))
+                new PaymentConfirmationWindow(trade, model.dataModel.getSellersPaymentAccountPayload(),
+                        getOptionalHolderName().orElse(null), model.dataModel.isSignWitnessTrade())
                         .onAction(this::confirmPaymentReceived)
-                        .closeButtonText(Res.get("shared.cancel"))
                         .show();
             } else {
                 confirmPaymentReceived();
@@ -381,82 +379,30 @@ public class SellerStep3View extends TradeStepView {
         }
     }
 
-    private void showPopup() {
-        PaymentAccountPayload paymentAccountPayload = model.dataModel.getSellersPaymentAccountPayload();
+    @Override
+    protected void showPaymentReminder() {
+        if (!trade.isPaymentSent() || trade.isPaymentReceived() || trade.isPayoutPublished()) return;
         String key = "confirmPayment" + trade.getId();
-        String message = "";
-        String tradeVolumeWithCode = VolumeUtil.formatVolumeWithCode(trade.getVolume());
-        String currencyName = getCurrencyName(trade);
-        String part1 = Res.get("portfolio.pending.step3_seller.part", currencyName);
-        if (paymentAccountPayload instanceof AssetAccountPayload) {
-            String address = ((AssetAccountPayload) paymentAccountPayload).getAddress();
-            String explorerOrWalletString = isXmrTrade() ?
-                    Res.get("portfolio.pending.step3_seller.crypto.wallet", currencyName) :
-                    Res.get("portfolio.pending.step3_seller.crypto.explorer", currencyName);
-            message = Res.get("portfolio.pending.step3_seller.crypto",
-                    part1,
-                    explorerOrWalletString,
-                    address,
-                    tradeVolumeWithCode,
-                    currencyName);
-        } else {
-            if (paymentAccountPayload instanceof USPostalMoneyOrderAccountPayload) {
-                message = Res.get("portfolio.pending.step3_seller.postal", part1, tradeVolumeWithCode);
-            } else if (paymentAccountPayload instanceof PayByMailAccountPayload) {
-                    message = Res.get("portfolio.pending.step3_seller.payByMail", part1, tradeVolumeWithCode);
-            } else if (paymentAccountPayload instanceof BlikAccountPayload) {
-                message = Res.get("portfolio.pending.step3_seller.part.blik");
-            } else if (!(paymentAccountPayload instanceof WesternUnionAccountPayload) &&
-                    !(paymentAccountPayload instanceof HalCashAccountPayload) &&
-                    !(paymentAccountPayload instanceof F2FAccountPayload) &&
-                    !(paymentAccountPayload instanceof AmazonGiftCardAccountPayload)) {
-                message = Res.get("portfolio.pending.step3_seller.bank", currencyName, tradeVolumeWithCode);
-            }
-
-            String part = Res.get("portfolio.pending.step3_seller.openDispute");
-            if (paymentAccountPayload instanceof CashDepositAccountPayload)
-                message = message + Res.get("portfolio.pending.step3_seller.cash", part);
-            else if (paymentAccountPayload instanceof WesternUnionAccountPayload)
-                message = message + Res.get("portfolio.pending.step3_seller.westernUnion");
-            else if (paymentAccountPayload instanceof MoneyGramAccountPayload)
-                message = message + Res.get("portfolio.pending.step3_seller.moneyGram");
-            else if (paymentAccountPayload instanceof HalCashAccountPayload)
-                message = message + Res.get("portfolio.pending.step3_seller.halCash");
-            else if (paymentAccountPayload instanceof F2FAccountPayload)
-                message = part1;
-            else if (paymentAccountPayload instanceof AmazonGiftCardAccountPayload)
-                message = Res.get("portfolio.pending.step3_seller.amazonGiftCard");
-
-            Optional<String> optionalHolderName = getOptionalHolderName();
-            if (optionalHolderName.isPresent()) {
-                message += Res.get("portfolio.pending.step3_seller.bankCheck", optionalHolderName.get(), part);
-            }
-
-            if (model.dataModel.isSignWitnessTrade()) {
-                message += "\n\n" + Res.get("portfolio.pending.step3_seller.onPaymentReceived.signer");
-            }
-        }
         if (!DevEnv.isDevMode() && DontShowAgainLookup.showAgain(key)) {
             DontShowAgainLookup.dontShowAgain(key, true);
-            new Popup().headLine(Res.get("popup.attention.forTradeWithId", trade.getShortId()))
-                    .attention(message)
-                    .show();
+            new PaymentInstructionsWindow(trade, model.dataModel.getSellersPaymentAccountPayload(), false,
+                    getOptionalHolderName().orElse(null), model.dataModel.isSignWitnessTrade()).show();
         }
     }
 
     private void confirmPaymentReceived() {
         log.info("User pressed the [Confirm payment receipt] button for Trade {}", trade.getShortId());
         busyAnimation.play();
-        setTradeStatus(Res.get("shared.preparingConfirmation"));
-        confirmButton.setDisable(true);
+        setPreparingConfirmation();
+        disableConfirmationButton(confirmButton);
 
-        model.dataModel.onPaymentReceived(() -> {
-        }, errorMessage -> {
+        model.dataModel.onPaymentReceived(trade, () -> {
+        }, errorMessage -> UserThread.execute(() -> {
             busyAnimation.stop();
             new Popup().warning(Res.get("popup.warning.sendMsgFailed") + "\n\n" + errorMessage).show();
             confirmButton.setDisable(!confirmPaymentReceivedPermitted());
-            UserThread.execute(() -> setTradeStatus("Error confirming payment received."));
-        });
+            setTradeStatus("Error confirming payment received");
+        }));
     }
 
     private Optional<String> getOptionalHolderName() {

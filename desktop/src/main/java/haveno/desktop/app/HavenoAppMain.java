@@ -17,17 +17,22 @@
 
 package haveno.desktop.app;
 
+import com.google.inject.ProvisionException;
 import haveno.common.UserThread;
 import haveno.common.app.AppModule;
 import haveno.common.app.DevEnv;
 import haveno.common.app.Version;
 import haveno.common.crypto.IncorrectPasswordException;
+import haveno.common.util.Utilities;
 import haveno.core.app.AvoidStandbyModeService;
 import haveno.core.app.HavenoExecutable;
 import haveno.core.locale.Res;
 import haveno.core.locale.TradeCurrency;
+import haveno.core.user.CookieKey;
 import haveno.core.user.Preferences;
+import haveno.core.user.StartupSettings;
 import haveno.core.xmr.nodes.XmrNodes;
+import haveno.core.xmr.wallet.XmrWalletService;
 import haveno.desktop.common.UITimer;
 import haveno.desktop.common.view.guice.InjectorViewFactory;
 import haveno.desktop.setup.DesktopPersistedDataHost;
@@ -35,6 +40,7 @@ import javafx.application.Application;
 import javafx.application.Platform;
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.Arrays;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 
@@ -55,6 +61,12 @@ public class HavenoAppMain extends HavenoExecutable {
         // realMain method:
         Thread.currentThread().setContextClassLoader(HavenoAppMain.class.getClassLoader());
 
+        // recovery must bypass normal account, wallet and persistence startup
+        if (args.length > 0 && PasswordRecoveryLauncher.OPTION.equals(args[0])) {
+            if (Utilities.isLinux()) System.setProperty("prism.lcdtext", "false");
+            Application.launch(PasswordRecoveryApp.class, Arrays.copyOfRange(args, 1, args.length));
+            return;
+        }
         new HavenoAppMain().execute(args);
     }
 
@@ -75,6 +87,13 @@ public class HavenoAppMain extends HavenoExecutable {
 
     @Override
     protected void launchApplication() {
+        // select the renderer before JavaFX initializes, while encrypted preferences are still unavailable
+        if (System.getProperty("prism.order") == null &&
+                StartupSettings.read(config.appDataDir).getAsOptionalBoolean(CookieKey.USE_SOFTWARE_RENDERING).orElse(false)) {
+            System.setProperty("prism.order", "sw");
+        }
+        log.info("JavaFX rendering pipeline order: {}", System.getProperty("prism.order", "default"));
+
         HavenoApp.setAppLaunchedHandler(application -> {
             HavenoAppMain.this.application = (HavenoApp) application;
             // Map to user thread!
@@ -97,6 +116,15 @@ public class HavenoAppMain extends HavenoExecutable {
     @Override
     public void handleUncaughtException(Throwable throwable, boolean doShutDown) {
         application.handleUncaughtException(throwable, doShutDown);
+    }
+
+    @Override
+    protected void onStartupFailed(Throwable e) {
+        isStartupFailed = true;
+        Throwable cause = e instanceof ProvisionException && e.getCause() != null ? e.getCause() : e; // guice wraps constructor failures
+        log.error("Error starting application", cause);
+        UserThread.execute(() -> application.showStartupFailure(cause,
+                () -> new Thread(() -> shutDownNoPersist(null, false), "Startup-failure-shutdown").start()));
     }
 
 
@@ -143,7 +171,7 @@ public class HavenoAppMain extends HavenoExecutable {
         }
         if (startupWizardResult.getUseTorForXmr() != null) preferences.setUseTorForXmrOrdinal(startupWizardResult.getUseTorForXmr().ordinal());
         // last: force-persists the preferences, making all wizard choices durable before startup continues
-        preferences.setTacAcceptedV190(true);
+        preferences.setTacAcceptedVersion(Version.TAC_VERSION);
     }
 
     @Override
@@ -176,7 +204,6 @@ public class HavenoAppMain extends HavenoExecutable {
 
         CompletableFuture<Boolean> loginResult = new CompletableFuture<>();
         Platform.setImplicitExit(false);
-        application.showLoginProgress();
         // account keys must be unlocked before persistence is read
         CompletableFuture.supplyAsync(() -> super.loginAccount().join(),
                 task -> new Thread(task, "AccountLogin").start()).whenComplete((opened, failure) -> UserThread.execute(() -> {
@@ -185,6 +212,7 @@ public class HavenoAppMain extends HavenoExecutable {
                         Throwable cause = failure instanceof CompletionException
                                 ? failure.getCause() : failure;
                         log.error("Error opening account", cause);
+                        isStartupFailed = true;
                         // completing exceptionally starts shutdown, which can wait for services
                         application.showLoginFailure(cause, () -> new Thread(
                                 () -> loginResult.completeExceptionally(cause), "Account-login-failure-shutdown").start());
@@ -235,13 +263,19 @@ public class HavenoAppMain extends HavenoExecutable {
                 // create the account off the JavaFX thread (generating the keys is slow)
                 result -> new Thread(() -> {
                     try {
-                        if (result.getWalletSeed() != null) accountService.setWalletImportDetails(result.getWalletSeed(), result.getWalletRestoreHeight(), result.getWalletRestoreDate());
-                        accountService.createAccount(result.getPassword());
+                        XmrWalletService xmrWalletService = injector.getInstance(XmrWalletService.class); // listens for the account to retain an orphaned wallet
+                        accountService.createAccount(result.getPassword(), result.getWalletSeed() == null ? null
+                                : () -> xmrWalletService.createMainWalletFromSeed(result.getWalletSeed(), result.getWalletRestoreHeight(), result.getWalletRestoreDate()));
                         startupWizardResult = result;
                         UserThread.execute(() -> loginResult.complete(accountService.isAccountOpen()));
                     } catch (Throwable t) {
                         log.error("Error creating account", t);
-                        UserThread.execute(() -> loginResult.completeExceptionally(t));
+                        UserThread.execute(() -> {
+                            if (application.isShutDownRequested() || isShutDownStarted) return;
+                            isStartupFailed = true;
+                            application.showLoginFailure(t, () -> new Thread(
+                                    () -> loginResult.completeExceptionally(t), "Account-creation-failure-shutdown").start());
+                        });
                     }
                 }, "CreateAccount").start(),
 

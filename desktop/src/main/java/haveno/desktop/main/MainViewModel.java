@@ -19,6 +19,7 @@ package haveno.desktop.main;
 
 import com.google.inject.Inject;
 
+import haveno.core.update.UpdateService;
 import haveno.common.ThreadUtils;
 import haveno.common.Timer;
 import haveno.common.UserThread;
@@ -32,6 +33,7 @@ import haveno.core.account.sign.SignedWitnessService;
 import haveno.core.account.witness.AccountAgeWitnessService;
 import haveno.core.alert.PrivateNotificationManager;
 import haveno.core.api.XmrConnectionService;
+import haveno.core.api.model.XmrBalanceInfo;
 import haveno.core.app.HavenoSetup;
 import haveno.core.locale.CryptoCurrency;
 import haveno.core.locale.CurrencyUtil;
@@ -44,11 +46,12 @@ import haveno.core.payment.CryptoCurrencyAccount;
 import haveno.core.payment.RevolutAccount;
 import haveno.core.presentation.BalancePresentation;
 import haveno.core.presentation.SupportTicketsPresentation;
-import haveno.core.presentation.TradePresentation;
+import haveno.core.provider.price.MarketPrice;
 import haveno.core.provider.price.PriceFeedService;
 import haveno.core.trade.ArbitratorTrade;
 import haveno.core.trade.HavenoUtils;
 import haveno.core.trade.TradeManager;
+import haveno.core.trade.Trade;
 import haveno.core.user.DontShowAgainLookup;
 import haveno.core.user.Preferences;
 import haveno.core.user.Preferences.UseTorForXmr;
@@ -56,6 +59,9 @@ import haveno.core.user.User;
 import haveno.core.util.FormattingUtils;
 import haveno.core.xmr.wallet.XmrWalletService;
 import haveno.desktop.Navigation;
+import haveno.desktop.main.overlays.windows.TradePeriodWindow;
+import haveno.desktop.main.portfolio.PortfolioView;
+import haveno.desktop.main.portfolio.pendingtrades.PendingTradesView;
 import haveno.desktop.app.HavenoApp;
 import haveno.desktop.common.model.ViewModel;
 import haveno.desktop.components.TxIdTextField;
@@ -76,7 +82,6 @@ import haveno.desktop.main.presentation.AccountPresentation;
 import haveno.desktop.main.presentation.MarketPricePresentation;
 import haveno.desktop.main.presentation.SettingsPresentation;
 import haveno.desktop.main.shared.PriceFeedComboBoxItem;
-import haveno.desktop.util.DisplayUtils;
 import haveno.desktop.util.GUIUtil;
 import haveno.network.p2p.BootstrapListener;
 import haveno.network.p2p.P2PService;
@@ -85,6 +90,9 @@ import javafx.beans.property.BooleanProperty;
 import javafx.beans.property.DoubleProperty;
 import javafx.beans.property.IntegerProperty;
 import javafx.beans.property.ObjectProperty;
+import javafx.beans.property.ReadOnlyBooleanProperty;
+import javafx.beans.property.ReadOnlyLongProperty;
+import javafx.beans.property.ReadOnlyObjectProperty;
 import javafx.beans.property.SimpleBooleanProperty;
 import javafx.beans.property.SimpleDoubleProperty;
 import javafx.beans.property.SimpleStringProperty;
@@ -98,7 +106,6 @@ import org.fxmisc.easybind.monadic.MonadicBinding;
 
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.Date;
 import java.util.List;
 import java.util.Optional;
 import java.util.PriorityQueue;
@@ -112,7 +119,6 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
     private final XmrConnectionService xmrConnectionService;
     private final User user;
     private final BalancePresentation balancePresentation;
-    private final TradePresentation tradePresentation;
     private final SupportTicketsPresentation supportTicketsPresentation;
     private final MarketPricePresentation marketPricePresentation;
     private final AccountPresentation accountPresentation;
@@ -120,6 +126,7 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
     private final P2PService p2PService;
     private final TradeManager tradeManager;
     private final OpenOfferManager openOfferManager;
+    private final UpdateService updates;
     @Getter
     private final Preferences preferences;
     private final PrivateNotificationManager privateNotificationManager;
@@ -137,6 +144,8 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
 
     @Getter
     private final BooleanProperty showAppScreen = new SimpleBooleanProperty();
+    @Getter
+    private final ReadOnlyBooleanProperty passwordRecoveryRequired;
     private final DoubleProperty combinedSyncProgress = new SimpleDoubleProperty(-1);
     private final BooleanProperty isSplashScreenRemoved = new SimpleBooleanProperty();
     private final StringProperty footerVersionInfo = new SimpleStringProperty();
@@ -158,7 +167,6 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
                          XmrWalletService xmrWalletService,
                          User user,
                          BalancePresentation balancePresentation,
-                         TradePresentation tradePresentation,
                          SupportTicketsPresentation supportTicketsPresentation,
                          MarketPricePresentation marketPricePresentation,
                          AccountPresentation accountPresentation,
@@ -166,6 +174,7 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
                          P2PService p2PService,
                          TradeManager tradeManager,
                          OpenOfferManager openOfferManager,
+                         UpdateService updates,
                          Preferences preferences,
                          PrivateNotificationManager privateNotificationManager,
                          WalletPasswordWindow walletPasswordWindow,
@@ -179,9 +188,9 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
                          Navigation navigation) {
         this.havenoSetup = havenoSetup;
         this.xmrConnectionService = xmrConnectionService;
+        passwordRecoveryRequired = xmrWalletService.passwordRecoveryRequiredProperty();
         this.user = user;
         this.balancePresentation = balancePresentation;
-        this.tradePresentation = tradePresentation;
         this.supportTicketsPresentation = supportTicketsPresentation;
         this.marketPricePresentation = marketPricePresentation;
         this.accountPresentation = accountPresentation;
@@ -189,6 +198,7 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
         this.p2PService = p2PService;
         this.tradeManager = tradeManager;
         this.openOfferManager = openOfferManager;
+        this.updates = updates;
         this.preferences = preferences;
         this.privateNotificationManager = privateNotificationManager;
         this.walletPasswordWindow = walletPasswordWindow;
@@ -209,6 +219,9 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
 
         setupHandlers();
         havenoSetup.addHavenoSetupListener(this);
+
+        // persisted trades are loaded and not yet initialized, so later trade activity notifies
+        notificationCenter.onTradesRestored();
     }
 
 
@@ -235,31 +248,22 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
                         }
 
                         // check trade period
-                        Date maxTradePeriodDate = trade.getMaxTradePeriodDate();
                         String key;
                         switch (trade.getPeriodState()) {
                             case FIRST_HALF:
                                 break;
                             case SECOND_HALF:
-                                key = "displayHalfTradePeriodOver" + trade.getId();
-                                if (DontShowAgainLookup.showAgain(key)) {
-                                    DontShowAgainLookup.dontShowAgain(key, true);
-                                    if (trade instanceof ArbitratorTrade) break; // skip popup if arbitrator trade
-                                    new Popup().warning(Res.get("popup.warning.tradePeriod.halfReached",
-                                            trade.getShortId(),
-                                            DisplayUtils.formatDateTime(maxTradePeriodDate)))
-                                            .show();
-                                }
-                                break;
                             case TRADE_PERIOD_OVER:
-                                key = "displayTradePeriodOver" + trade.getId();
+                                key = (trade.getPeriodState() == Trade.TradePeriodState.SECOND_HALF ?
+                                        "displayHalfTradePeriodOver" : "displayTradePeriodOver") + trade.getId();
                                 if (DontShowAgainLookup.showAgain(key)) {
                                     DontShowAgainLookup.dontShowAgain(key, true);
                                     if (trade instanceof ArbitratorTrade) break; // skip popup if arbitrator trade
-                                    new Popup().warning(Res.get("popup.warning.tradePeriod.ended",
-                                            trade.getShortId(),
-                                            DisplayUtils.formatDateTime(maxTradePeriodDate)))
-                                            .show();
+                                    UserThread.execute(() -> {
+                                        if (trade.isPayoutPublished()) return;
+                                        new TradePeriodWindow(trade).onAction(() -> navigation.navigateToWithData(trade,
+                                                MainView.class, PortfolioView.class, PendingTradesView.class)).show();
+                                    });
                                 }
                                 break;
                         }
@@ -280,18 +284,6 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
         }
 
         UserThread.execute(() -> getShowAppScreen().set(true));
-
-        // show welcome window
-        if (Config.baseCurrencyNetwork() == BaseCurrencyNetwork.XMR_STAGENET || Config.baseCurrencyNetwork() == BaseCurrencyNetwork.XMR_MAINNET) {
-            String key = Config.baseCurrencyNetwork() == BaseCurrencyNetwork.XMR_STAGENET ? "welcome.stagenet" : "welcome.mainnet";
-            if (DontShowAgainLookup.showAgain(key)) {
-                UserThread.runAfter(() -> {
-                    new WelcomeWindow()
-                            .dontShowAgainId(key)
-                            .show();
-                }, 1);
-            }
-        }
     }
 
 
@@ -302,12 +294,41 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
     // After showAppScreen is set and splash screen is faded out
     void onSplashScreenRemoved() {
         isSplashScreenRemoved.set(true);
+        if (Config.baseCurrencyNetwork().isMainnet())
+            UserThread.runAfter(this::checkDawnUpdates, 3);
 
         // Delay that as we want to know what is the current path of the navigation which is set
         // in MainView showAppScreen handler
         notificationCenter.onAllServicesAndViewsInitialized();
 
         maybeShowPopupsFromQueue();
+    }
+
+    private void checkDawnUpdates() {
+        if (!preferences.hasAutoCheckForUpdatesPreference()) {
+            new Popup().information(Res.get("dawn.update.prompt"))
+                    .actionButtonText(Res.get("dawn.update.enable"))
+                    .onAction(() -> {
+                        preferences.setAutoCheckForUpdates(true);
+                        checkDawnUpdates();
+                    })
+                    .closeButtonText(Res.get("dawn.update.disable"))
+                    .onClose(() -> preferences.setAutoCheckForUpdates(false))
+                    .show();
+            return;
+        }
+        updates.check(version -> new Popup().information(Res.get("dawn.update.available", version)).show());
+    }
+
+    void maybeShowWelcomeWindow() {
+        if (Config.baseCurrencyNetwork() == BaseCurrencyNetwork.XMR_STAGENET || Config.baseCurrencyNetwork() == BaseCurrencyNetwork.XMR_MAINNET) {
+            String key = Config.baseCurrencyNetwork() == BaseCurrencyNetwork.XMR_STAGENET ? "welcome.stagenet" : "welcome.mainnet";
+            if (DontShowAgainLookup.showAgain(key)) {
+                new WelcomeWindow()
+                        .dontShowAgainId(key)
+                        .show();
+            }
+        }
     }
 
     void onOpenDownloadWindow() {
@@ -407,13 +428,13 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
             }
         });
         
-        havenoSetup.setDisplayTorNetworkSettingsHandler(show -> {
+        havenoSetup.setDisplayTorNetworkSettingsHandler(show -> UserThread.execute(() -> {
             if (show) {
                 torNetworkSettingsWindow.show();
             } else if (torNetworkSettingsWindow.isDisplayed()) {
                 torNetworkSettingsWindow.hide();
             }
-        });
+        }));
 
         havenoSetup.setChainFileLockedExceptionHandler(msg -> new Popup().warning(msg)
                 .useShutDownButton()
@@ -441,7 +462,11 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
                         .onClose(privateNotificationManager::removePrivateNotification)
                         .useIUnderstandButton()
                         .show());
-        havenoSetup.setDisplaySecurityRecommendationHandler(key -> {});
+        havenoSetup.setDisplaySecurityRecommendationHandler(key ->
+                new Popup().headLine(Res.get("popup.securityRecommendation.headline"))
+                        .information(Res.get("popup.securityRecommendation.msg"))
+                        .dontShowAgainId(key)
+                        .show());
         havenoSetup.setDisplaySignedByArbitratorHandler(key -> accountPresentation.showOneTimeAccountSigningPopup(
                 key, "popup.accountSigning.signedByArbitrator"));
         havenoSetup.setDisplaySignedByPeerHandler(key -> accountPresentation.showOneTimeAccountSigningPopup(
@@ -484,7 +509,7 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
         });
 
         havenoSetup.setTorAddressUpgradeHandler(() -> new Popup().information(Res.get("popup.info.torMigration.msg"))
-                .actionButtonTextWithGoTo("navigation.account.backup")
+                .actionButtonTextWithGoTo("account.menu.backup")
                 .onAction(() -> {
                     navigation.setReturnPath(navigation.getCurrentPath());
                     navigation.navigateTo(MainView.class, AccountView.class, BackupView.class);
@@ -666,24 +691,28 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
         return havenoSetup.getNewVersionAvailableProperty();
     }
 
-    StringProperty getNumOpenSupportTickets() {
-        return supportTicketsPresentation.getNumOpenSupportTickets();
-    }
-
     BooleanProperty getShowOpenSupportTicketsNotification() {
         return supportTicketsPresentation.getShowOpenSupportTicketsNotification();
     }
 
-    BooleanProperty getShowPendingTradesNotification() {
-        return tradePresentation.getShowPendingTradesNotification();
+    ReadOnlyBooleanProperty getUnreadPortfolio() {
+        return notificationCenter.unreadPortfolioProperty();
     }
 
-    StringProperty getNumPendingTrades() {
-        return tradePresentation.getNumPendingTrades();
+    ReadOnlyLongProperty getOpenTradeCount() {
+        return notificationCenter.openTradeCountProperty();
     }
 
     StringProperty getAvailableBalance() {
         return balancePresentation.getAvailableBalance();
+    }
+
+    ReadOnlyObjectProperty<XmrBalanceInfo> balanceInfoProperty() {
+        return balancePresentation.balanceInfoProperty();
+    }
+
+    ReadOnlyObjectProperty<MarketPrice> balancePriceProperty() {
+        return marketPricePresentation.balancePriceProperty();
     }
 
     StringProperty getReservedBalance() {
@@ -784,10 +813,6 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
 
     StringProperty getMarketPrice() {
         return marketPricePresentation.getMarketPrice();
-    }
-
-    StringProperty getMarketPrice(String currencyCode) {
-        return marketPricePresentation.getMarketPrice(currencyCode);
     }
 
     public ObservableList<PriceFeedComboBoxItem> getPriceFeedComboBoxItems() {

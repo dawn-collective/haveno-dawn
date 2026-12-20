@@ -84,10 +84,25 @@ public class CoinUtilTest {
     }
 
     @Test
+    public void testDawnTerms() {
+        assertEquals(new BigInteger("20000000000"), Restrictions.getMinTradeAmount());
+        assertEquals(new BigInteger("20000000000"), Restrictions.getMinSecurityDeposit());
+        assertEquals(0.05, Restrictions.getMinSecurityDepositPct());
+        assertEquals(0.05, Restrictions.getDefaultSecurityDepositPct());
+        assertEquals(90, HavenoUtils.ARBITRATOR_ACK_TIMEOUT_SECONDS);
+        for (String code : new String[]{"USD", "BTC"}) {
+            assertEquals(0.0, HavenoUtils.getMakerFeePct(code, false));
+            assertEquals(0.004, HavenoUtils.getTakerFeePct(code, false));
+            assertEquals(0.004, HavenoUtils.getMakerFeePct(code, true));
+            assertEquals(0.0, HavenoUtils.getTakerFeePct(code, true));
+        }
+    }
+
+    @Test
     public void testGetAdjustedAmount() {
         BigInteger result = CoinUtil.getAdjustedAmount(
-                HavenoUtils.xmrToAtomicUnits(0.1),
-                Price.valueOf("USD", 1000_0000),
+                HavenoUtils.xmrToAtomicUnits(0.02),
+                Price.parse("USD", "1000"),
                 Restrictions.getMinTradeAmount(),
                 HavenoUtils.xmrToAtomicUnits(0.2),
                 1);
@@ -100,46 +115,46 @@ public class CoinUtilTest {
         try {
             CoinUtil.getAdjustedAmount(
                     BigInteger.ZERO,
-                    Price.valueOf("USD", 1000_0000),
+                    Price.parse("USD", "1000"),
                     HavenoUtils.xmrToAtomicUnits(0.1),
                     HavenoUtils.xmrToAtomicUnits(0.2),
                     1);
             fail("Expected IllegalArgumentException to be thrown when amount is too low.");
         } catch (IllegalArgumentException iae) {
             assertEquals(
-                    "amount must be above minimum of 0.05 xmr but was 0.0 xmr",
+                    "amount must be above minimum of 0.02 xmr but was 0.0 xmr",
                     iae.getMessage(),
                     "Unexpected exception message."
             );
         }
 
         result = CoinUtil.getAdjustedAmount(
-                HavenoUtils.xmrToAtomicUnits(0.1),
-                Price.valueOf("USD", 1000_0000),
+                HavenoUtils.xmrToAtomicUnits(0.02),
+                Price.parse("USD", "1000"),
                 Restrictions.getMinTradeAmount(),
                 HavenoUtils.xmrToAtomicUnits(0.2),
                 1);
         assertEquals(
-                "0.05 XMR",
+                "0.02 XMR",
                 HavenoUtils.formatXmr(result, true),
                 "Minimum allowed trade amount should not be adjusted."
         );
 
         result = CoinUtil.getAdjustedAmount(
-                HavenoUtils.xmrToAtomicUnits(0.1),
-                Price.valueOf("USD", 1000_0000),
+                Restrictions.getMinTradeAmount(),
+                Price.parse("USD", "1000"),
                 Restrictions.getMinTradeAmount(),
                 HavenoUtils.xmrToAtomicUnits(0.25),
                 1);
         assertEquals(
-                "0.05 XMR",
+                "0.02 XMR",
                 HavenoUtils.formatXmr(result, true),
                 "Minimum trade amount allowed should respect maxTradeLimit and factor, if possible."
         );
 
         result = CoinUtil.getAdjustedAmount(
                 HavenoUtils.xmrToAtomicUnits(0.1),
-                Price.valueOf("USD", 1000_0000),
+                Price.parse("USD", "1000"),
                 HavenoUtils.xmrToAtomicUnits(0.1),
                 HavenoUtils.xmrToAtomicUnits(0.5),
                 1);

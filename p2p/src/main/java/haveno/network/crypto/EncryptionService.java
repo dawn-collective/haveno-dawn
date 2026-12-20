@@ -70,7 +70,7 @@ public class EncryptionService {
 
         try {
             final byte[] bytes = Encryption.decryptPayloadWithHmac(sealedAndSigned.getEncryptedPayloadWithHmac(), secretKey);
-            final protobuf.NetworkEnvelope envelope = protobuf.NetworkEnvelope.parseFrom(bytes);
+            final protobuf.NetworkEnvelope envelope = NetworkEnvelope.PROTO_PARSER.parseFrom(bytes);
             NetworkEnvelope decryptedPayload = networkProtoResolver.fromProto(envelope);
             return new DecryptedDataTuple(decryptedPayload, sealedAndSigned.getSigPublicKey());
         } catch (InvalidProtocolBufferException e) {
@@ -83,8 +83,13 @@ public class EncryptionService {
 
     public DecryptedMessageWithPubKey decryptAndVerify(SealedAndSigned sealedAndSigned) throws
             CryptoException, ProtobufferException {
+        return decryptAndVerify(sealedAndSigned, keyRing.getEncryptionKeyPair().getPrivate());
+    }
+
+    public DecryptedMessageWithPubKey decryptAndVerify(SealedAndSigned sealedAndSigned, PrivateKey privateKey) throws
+            CryptoException, ProtobufferException {
         DecryptedDataTuple decryptedDataTuple = decryptHybridWithSignature(sealedAndSigned,
-                keyRing.getEncryptionKeyPair().getPrivate());
+                privateKey);
         return new DecryptedMessageWithPubKey(decryptedDataTuple.getNetworkEnvelope(),
                 decryptedDataTuple.getSigPublicKey());
     }

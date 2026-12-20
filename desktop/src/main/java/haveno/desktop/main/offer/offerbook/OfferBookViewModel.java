@@ -17,17 +17,12 @@
 
 package haveno.desktop.main.offer.offerbook;
 
-import com.google.common.base.Joiner;
-
-import haveno.common.ThreadUtils;
 import haveno.common.Timer;
 import haveno.common.UserThread;
 import haveno.common.handlers.ErrorMessageHandler;
 import haveno.common.handlers.ResultHandler;
 import haveno.core.account.witness.AccountAgeWitnessService;
 import haveno.core.api.CoreApi;
-import haveno.core.locale.BankUtil;
-import haveno.core.locale.CountryUtil;
 import haveno.core.locale.CryptoCurrency;
 import haveno.core.locale.CurrencyUtil;
 import haveno.core.locale.Res;
@@ -53,6 +48,7 @@ import haveno.core.util.PriceUtil;
 import haveno.core.util.VolumeUtil;
 import haveno.core.util.coin.CoinFormatter;
 import haveno.core.xmr.setup.WalletsSetup;
+import haveno.core.xmr.wallet.Restrictions;
 import haveno.desktop.Navigation;
 import haveno.desktop.common.model.ActivatableViewModel;
 import haveno.desktop.main.MainView;
@@ -83,12 +79,12 @@ import java.text.DecimalFormat;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
@@ -124,10 +120,9 @@ abstract class OfferBookViewModel extends ActivatableViewModel {
 
     final StringProperty tradeCurrencyCode = new SimpleStringProperty();
     
-    private static final Object processOfferBookListItemsLock = new Object();
     @Nullable
-    private static Timer processOfferBookListItemsTimer;
-    private final String THREAD_ID = OfferBookViewModel.class.getSimpleName();
+    private Timer fillCurrenciesTimer;
+    private Timer filtersHideOffersTimer;
 
     private OfferView.OfferActionHandler offerActionHandler;
 
@@ -137,7 +132,7 @@ abstract class OfferBookViewModel extends ActivatableViewModel {
 
     boolean isTabSelected;
     String filterText = "";
-    final BooleanProperty filterTextHidesOffers = new SimpleBooleanProperty();
+    final BooleanProperty filtersHideOffers = new SimpleBooleanProperty();
     final BooleanProperty showAllTradeCurrenciesProperty = new SimpleBooleanProperty(true);
     final BooleanProperty disableMatchToggle = new SimpleBooleanProperty();
     final IntegerProperty maxPlacesForAmount = new SimpleIntegerProperty();
@@ -195,18 +190,18 @@ abstract class OfferBookViewModel extends ActivatableViewModel {
 
         // refresh on offer changes
         offerBook.getOfferBookListItems().addListener((ListChangeListener<OfferBookListItem>) c -> {
-            synchronized (processOfferBookListItemsLock) {
-                if (processOfferBookListItemsTimer == null) {
-                    processOfferBookListItemsTimer = UserThread.runAfter(() -> {
-                        ThreadUtils.execute(() -> {
-                            offerBook.fillOfferCountMaps();
-                            fillCurrencies();
-                            synchronized (processOfferBookListItemsLock) {
-                                processOfferBookListItemsTimer = null;
-                            }
-                        }, THREAD_ID);
-                    }, 100, TimeUnit.MILLISECONDS);
-                }
+            if (fillCurrenciesTimer == null) {
+                fillCurrenciesTimer = UserThread.runAfter(() -> {
+                    fillCurrenciesTimer = null;
+                    fillCurrencies();
+                }, 100, TimeUnit.MILLISECONDS);
+            }
+
+            if (filtersHideOffersTimer == null) {
+                filtersHideOffersTimer = UserThread.runAfter(() -> {
+                    filtersHideOffersTimer = null;
+                    updateFiltersHideOffers();
+                }, 100, TimeUnit.MILLISECONDS);
             }
 
             // TODO: This is removed because it's expensive to re-filter offers for every change (high cpu for many offers).
@@ -379,12 +374,14 @@ abstract class OfferBookViewModel extends ActivatableViewModel {
         showNoDepositOffers = isSelected;
         preferences.setShowNoDepositOffers(isSelected);
         filterOffers();
+        fillCurrencies();
     }
 
     void onShowPrivateOffers(boolean isSelected) {
         showPrivateOffers = isSelected;
         preferences.setShowPrivateOffers(isSelected);
         filterOffers();
+        fillCurrencies();
     }
 
 
@@ -398,14 +395,6 @@ abstract class OfferBookViewModel extends ActivatableViewModel {
 
     SortedList<OfferBookListItem> getOfferList() {
         return sortedItems;
-    }
-
-    Map<String, Integer> getBuyOfferCounts() {
-        return offerBook.getBuyOfferCountMap();
-    }
-
-    Map<String, Integer> getSellOfferCounts() {
-        return offerBook.getSellOfferCountMap();
     }
 
     boolean isMyOffer(Offer offer) {
@@ -425,19 +414,21 @@ abstract class OfferBookViewModel extends ActivatableViewModel {
     }
 
     Map<String, Integer> getOfferCounts() {
-        return OfferViewUtil.isShownAsBuyOffer(getDirection(), getSelectedTradeCurrency()) ? getSellOfferCounts() : getBuyOfferCounts();
+        Map<String, Integer> counts = new HashMap<>();
+        for (OfferBookListItem item : new ArrayList<>(offerBook.getOfferBookListItems())) {
+            Offer offer = item.getOffer();
+            if (offer.getDirection() != direction && matchesOfferType(item)) {
+                counts.merge(offer.getCounterCurrencyCode(), 1, Integer::sum);
+            }
+        }
+        return counts;
     }
 
     // Number of offers per payment method matching currency, direction, passphrase, and no-deposit filters.
     Map<String, Integer> getPaymentMethodOfferCounts() {
         Map<String, Integer> counts = new HashMap<>();
-        Predicate<OfferBookListItem> predicate = getCurrencyAndMethodPredicate(direction, selectedTradeCurrency, false);
-        // Apply lock/passphrase and no-deposit filters (matching filterOffers logic)
-        predicate = predicate.and(offerBookListItem -> {
-            if (direction == OfferDirection.BUY && showNoDepositOffers) return offerBookListItem.getOffer().hasBuyerAsTakerWithoutDeposit();
-            if (showPrivateOffers) return offerBookListItem.getOffer().isPrivateOffer();
-            return !offerBookListItem.getOffer().isPrivateOffer();
-        });
+        Predicate<OfferBookListItem> predicate = getCurrencyAndMethodPredicate(direction, selectedTradeCurrency, false)
+                .and(this::matchesOfferType);
         for (OfferBookListItem item : new ArrayList<>(offerBook.getOfferBookListItems())) {
             if (predicate.test(item)) {
                 counts.merge(item.getOffer().getPaymentMethod().getId(), 1, Integer::sum);
@@ -551,76 +542,6 @@ abstract class OfferBookViewModel extends ActivatableViewModel {
         return CurrencyUtil.isVolumeRoundedToNearestUnit(item.getOffer().getCounterCurrencyCode()) ? GUIUtil.NUM_DECIMALS_UNIT : GUIUtil.NUM_DECIMALS_PRECISE;
     }
 
-    String getPaymentMethod(OfferBookListItem item) {
-        String result = "";
-        if (item != null) {
-            Offer offer = item.getOffer();
-            String method = Res.get(offer.getPaymentMethod().getId() + "_SHORT");
-            String methodCountryCode = offer.getCountryCode();
-            if (isF2F(offer)) {
-                result = method + " (" + methodCountryCode + ", " + offer.getF2FCity() + ")";
-            } else {
-                if (methodCountryCode != null)
-                    result = method + " (" + methodCountryCode + ")";
-                else
-                    result = method;
-            }
-
-        }
-        return result;
-    }
-
-    String getPaymentMethodToolTip(OfferBookListItem item) {
-        String result = "";
-        if (item != null) {
-            Offer offer = item.getOffer();
-            result = Res.getWithCol("shared.paymentMethod") + " " + Res.get(offer.getPaymentMethod().getId());
-            result += "\n" + Res.getWithCol("shared.currency") + " " + CurrencyUtil.getNameAndCode(offer.getCounterCurrencyCode());
-
-            String countryCode = offer.getCountryCode();
-            if (isF2F(offer)) {
-                if (countryCode != null) {
-                    result += "\n" + Res.get("payment.f2f.offerbook.tooltip.countryAndCity",
-                            CountryUtil.getNameByCode(countryCode), offer.getF2FCity());
-                }
-            } else {
-                if (countryCode != null) {
-                    String bankId = offer.getBankId();
-                    if (bankId != null && !bankId.equals("null")) {
-                        if (BankUtil.isBankIdRequired(countryCode))
-                            result += "\n" + Res.get("offerbook.offerersBankId", bankId);
-                        else if (BankUtil.isBankNameRequired(countryCode))
-                            result += "\n" + Res.get("offerbook.offerersBankName", bankId);
-                    }
-                }
-
-                if (countryCode != null)
-                    result += "\n" + Res.get("offerbook.offerersBankSeat", CountryUtil.getNameByCode(countryCode));
-
-                List<String> acceptedCountryCodes = offer.getAcceptedCountryCodes();
-                List<String> acceptedBanks = offer.getAcceptedBankIds();
-                if (acceptedCountryCodes != null && !acceptedCountryCodes.isEmpty()) {
-                    if (CountryUtil.containsAllSepaEuroCountries(acceptedCountryCodes))
-                        result += "\n" + Res.get("offerbook.offerersAcceptedBankSeatsEuro");
-                    else
-                        result += "\n" + Res.get("offerbook.offerersAcceptedBankSeats", CountryUtil.getNamesByCodesString(acceptedCountryCodes));
-                } else if (acceptedBanks != null && !acceptedBanks.isEmpty()) {
-                    if (offer.getPaymentMethod().equals(PaymentMethod.SAME_BANK))
-                        result += "\n" + Res.getWithCol("shared.bankName") + " " + acceptedBanks.get(0);
-                    else if (offer.getPaymentMethod().equals(PaymentMethod.SPECIFIC_BANKS))
-                        result += "\n" + Res.getWithCol("shared.acceptedBanks") + " " + Joiner.on(", ").join(acceptedBanks);
-                }
-            }
-            if (offer.getCombinedExtraInfo() != null && !offer.getCombinedExtraInfo().isEmpty())
-                result += "\n" + Res.get("payment.shared.extraInfo.tooltip", offer.getCombinedExtraInfo());
-        }
-        return result;
-    }
-
-    private boolean isF2F(Offer offer) {
-        return offer.getPaymentMethod().equals(PaymentMethod.F2F);
-    }
-
     String getDirectionLabelTooltip(Offer offer) {
         return getDirectionWithCodeDetailed(offer.getMirroredDirection(), offer.getCounterCurrencyCode());
     }
@@ -690,12 +611,7 @@ abstract class OfferBookViewModel extends ActivatableViewModel {
                 getCurrencyAndMethodPredicate(direction, selectedTradeCurrency, true).and(getOffersMatchingMyAccountsPredicate()) :
                 getCurrencyAndMethodPredicate(direction, selectedTradeCurrency, true);
 
-        // no deposit filter shows only no-deposit offers, lock filter shows only private offers, otherwise only public offers
-        predicate = predicate.and(offerBookListItem -> {
-            if (direction == OfferDirection.BUY && showNoDepositOffers) return offerBookListItem.getOffer().hasBuyerAsTakerWithoutDeposit();
-            if (showPrivateOffers) return offerBookListItem.getOffer().isPrivateOffer();
-            return !offerBookListItem.getOffer().isPrivateOffer();
-        });
+        predicate = predicate.and(this::matchesOfferType);
 
         if (!filterText.isEmpty()) {
 
@@ -713,7 +629,7 @@ abstract class OfferBookViewModel extends ActivatableViewModel {
 
             // filter short payment method
             nextPredicate = nextPredicate.or(offerBookListItem -> {
-                return getPaymentMethod(offerBookListItem).toLowerCase().contains(filterText.toLowerCase());
+                return OfferViewUtil.getPaymentMethod(offerBookListItem.getOffer()).toLowerCase().contains(filterText.toLowerCase());
             });
 
             // filter currencies
@@ -732,6 +648,13 @@ abstract class OfferBookViewModel extends ActivatableViewModel {
                         formatVolume(offer, false).toLowerCase().contains(filterText.toLowerCase());
             });
 
+            // filter deposit and price percentage, a typed number only from the start of a number so 0% matches neither 10% nor 1.00%
+            // (?U) matches the digits of any locale and \x{66B} is the Arabic decimal separator
+            Pattern numberPattern = Pattern.compile("(?U)(?<![\\d.\\x{66B}](?=\\d))" + Pattern.quote(filterText));
+            nextPredicate = nextPredicate.or(offerBookListItem ->
+                    numberPattern.matcher(getDeposit(offerBookListItem.getOffer())).find() ||
+                    numberPattern.matcher(getPriceAsPercentage(offerBookListItem)).find());
+
             // filter extra info
             nextPredicate = nextPredicate.or(offerBookListItem -> {
                 return offerBookListItem.getOffer().getCombinedExtraInfo() != null &&
@@ -739,11 +662,26 @@ abstract class OfferBookViewModel extends ActivatableViewModel {
             });
 
             filteredItems.setPredicate(predicate.and(nextPredicate));
-            filterTextHidesOffers.set(filteredItems.isEmpty() && offerBook.getOfferBookListItems().stream().anyMatch(predicate));
         } else {
             filteredItems.setPredicate(predicate);
-            filterTextHidesOffers.set(false);
         }
+        updateFiltersHideOffers();
+    }
+
+    private void updateFiltersHideOffers() {
+        // active filters hide every offer which would otherwise show for the selected currency and payment method
+        boolean filterActive = !filterText.isEmpty() || useOffersMatchingMyAccountsFilter || showPrivateOffers || (direction == OfferDirection.BUY && showNoDepositOffers);
+        Predicate<OfferBookListItem> unfiltered = getCurrencyAndMethodPredicate(direction, selectedTradeCurrency, true);
+        filtersHideOffers.set(filterActive && filteredItems.isEmpty() && offerBook.getOfferBookListItems().stream()
+                .anyMatch(item -> (matchesOfferType(item) || !item.getOffer().isPrivateOffer()) && unfiltered.test(item)));
+    }
+
+    private boolean matchesOfferType(OfferBookListItem item) {
+        // no deposit filter shows only no-deposit offers, lock filter shows only private offers, otherwise only public offers
+        Offer offer = item.getOffer();
+        if (direction == OfferDirection.BUY && showNoDepositOffers) return offer.hasBuyerAsTakerWithoutDeposit();
+        if (showPrivateOffers) return offer.isPrivateOffer();
+        return !offer.isPrivateOffer();
     }
 
     abstract Predicate<OfferBookListItem> getCurrencyAndMethodPredicate(OfferDirection direction,
@@ -754,7 +692,8 @@ abstract class OfferBookViewModel extends ActivatableViewModel {
         // This code duplicates code in the view at the button column. We need there the different results for
         // display in popups so we cannot replace that with the predicate. Any change need to be applied in both
         // places.
-        return offerBookListItem -> offerFilterService.canTakeOffer(offerBookListItem.getOffer(), false).isValid();
+        return offerBookListItem -> isMyOffer(offerBookListItem.getOffer()) ||
+                offerFilterService.canTakeOffer(offerBookListItem.getOffer(), false).isValid();
     }
 
     boolean isOfferBanned(Offer offer) {
@@ -800,9 +739,19 @@ abstract class OfferBookViewModel extends ActivatableViewModel {
         return (direction == OfferDirection.BUY) ? Res.get("shared.buyingXMRWith", currencyCode) : Res.get("shared.sellingXMRFor", currencyCode);
     }
 
-    public String formatDepositString(BigInteger deposit, long amount) {
+    // deposit of the taker as shown in the offer book
+    private String getDeposit(Offer offer) {
+        BigInteger deposit = offer.getDirection() == OfferDirection.SELL ? offer.getMaxBuyerSecurityDeposit() : offer.getMaxSellerSecurityDeposit();
+        return formatDepositString(deposit, offer.getAmount().longValueExact(), offer.isRange());
+    }
+
+    public String formatDepositString(BigInteger deposit, long amount, boolean isRange) {
         var percentage = FormattingUtils.formatToRoundedPercentWithSymbol(HavenoUtils.divide(deposit, BigInteger.valueOf(amount)));
-        return HavenoUtils.formatXmr(deposit) + " (" + percentage + ")";
+        if (deposit.signum() == 0) return percentage;
+
+        // the minimum deposit is a set amount for any trade amount
+        if (deposit.compareTo(Restrictions.getMinSecurityDeposit()) <= 0) return HavenoUtils.formatXmr(deposit);
+        return (isRange ? "<= " : "") + HavenoUtils.formatXmr(deposit) + " (" + percentage + ")";
     }
 
     PaymentMethod getShowAllEntryForPaymentMethod() {
@@ -846,6 +795,10 @@ abstract class OfferBookViewModel extends ActivatableViewModel {
     }
 
     abstract String getCurrencyCodeFromPreferences(OfferDirection direction);
+
+    public boolean hasClonedOffer(Offer offer) {
+        return openOfferManager.hasClonedOffer(offer.getId());
+    }
 
     public OpenOffer getOpenOffer(Offer offer) {
         return openOfferManager.getOpenOffer(offer.getId()).orElse(null);

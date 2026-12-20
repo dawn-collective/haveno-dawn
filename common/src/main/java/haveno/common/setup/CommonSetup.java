@@ -18,12 +18,14 @@
 package haveno.common.setup;
 
 import ch.qos.logback.classic.Level;
+import com.sun.management.HotSpotDiagnosticMXBean;
 import haveno.common.UserThread;
 import haveno.common.app.AsciiLogo;
 import haveno.common.app.DevEnv;
 import haveno.common.app.Log;
 import haveno.common.app.Version;
 import haveno.common.config.Config;
+import haveno.common.file.FileUtil;
 import haveno.common.util.Profiler;
 import haveno.common.util.Utilities;
 import lombok.extern.slf4j.Slf4j;
@@ -31,6 +33,7 @@ import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.bitcoinj.store.BlockStoreException;
 import sun.misc.Signal;
 
+import java.lang.management.ManagementFactory;
 import java.net.URISyntaxException;
 import java.nio.file.Paths;
 import java.util.Arrays;
@@ -44,7 +47,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public class CommonSetup {
     private static final int SHUTDOWN_WATCHDOG_MINUTES = 4;
     private static final AtomicBoolean exitScheduled = new AtomicBoolean();
-    private static final AtomicBoolean shutdownSignalReceived = new AtomicBoolean();
+    private static final AtomicBoolean shutdownWatchdogStarted = new AtomicBoolean();
     private static final AtomicBoolean shutdownHookRunning = new AtomicBoolean();
     private static final AtomicBoolean pipelineDisposedNpeLogged = new AtomicBoolean();
     private static volatile Thread shutdownHook;
@@ -65,6 +68,8 @@ public class CommonSetup {
 
     public static void setup(Config config, GracefulShutDownHandler gracefulShutDownHandler) {
         setupLog(config);
+        FileUtil.setOwnerOnlyPermissions(config.appDataDir.toPath()); // covers the wallet, stores and logs below it
+        setupHeapDump(config);
         AsciiLogo.showAsciiLogo();
         Version.setBaseCryptoNetworkId(config.baseCurrencyNetwork.ordinal());
         Version.printVersion();
@@ -124,9 +129,9 @@ public class CommonSetup {
         Thread.currentThread().setUncaughtExceptionHandler(handler);
     }
 
-    // true once an application exit is scheduled, a termination signal was received, or the JVM shutdown hook has started
+    // true once application exit is requested or the JVM shutdown hook has started
     private static boolean isShutdownInProgress() {
-        return exitScheduled.get() || shutdownSignalReceived.get() || shutdownHookRunning.get();
+        return exitScheduled.get() || shutdownWatchdogStarted.get() || shutdownHookRunning.get();
     }
 
     private static RepeatedThrow trackThrowSite(Throwable throwable) {
@@ -170,6 +175,23 @@ public class CommonSetup {
         Log.setLevel(Level.toLevel(config.logLevel));
     }
 
+    static void setupHeapDump(Config config) {
+        if (!config.dumpHeapOnOutOfMemoryError) return;
+
+        try {
+            String dumpPath = config.appDataDir.toPath().resolve("haveno-" + ProcessHandle.current().pid() +
+                    "-" + System.currentTimeMillis() + ".hprof").toAbsolutePath().toString();
+            HotSpotDiagnosticMXBean diagnostics = ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean.class);
+            // configure the JVM before loading application data; ExitOnOutOfMemoryError bypasses shutdown hooks
+            diagnostics.setVMOption("HeapDumpPath", dumpPath);
+            diagnostics.setVMOption("HeapDumpOnOutOfMemoryError", "true");
+            log.warn("Heap dump on out-of-memory enabled: {}. Dumps may contain wallet keys, passwords and other " +
+                    "private data, and require substantial disk space. Do not share them publicly.", dumpPath);
+        } catch (RuntimeException e) {
+            log.warn("Could not enable heap dump on out-of-memory", e);
+        }
+    }
+
     protected static void setSystemProperties() {
         if (Utilities.isLinux())
             System.setProperty("prism.lcdtext", "false");
@@ -206,10 +228,10 @@ public class CommonSetup {
         shutdownHook = hook;
     }
 
-    // Halts the process if a signal-initiated graceful shutdown does not complete in time,
-    // since the handled signals no longer trigger the JVM's own bounded shutdown sequence.
-    private static void startShutdownWatchdog() {
-        if (!shutdownSignalReceived.compareAndSet(false, true)) {
+    // Halts the process if graceful shutdown for application exit does not complete in time.
+    // Applies to UI requests and signals which do not trigger the JVM shutdown sequence.
+    public static void startShutdownWatchdog() {
+        if (!shutdownWatchdogStarted.compareAndSet(false, true)) {
             return;
         }
 

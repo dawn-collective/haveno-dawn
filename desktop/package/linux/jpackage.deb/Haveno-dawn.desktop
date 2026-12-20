@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Haveno-dawn
+GenericName=Monero Exchange
+Comment=A decentralized monero exchange network.
+Exec=/opt/haveno-dawn/bin/Haveno-dawn
+Icon=/opt/haveno-dawn/lib/Haveno-dawn.png
+Terminal=false
+Type=Application
+Categories=Network
+MimeType=
+StartupWMClass=haveno.desktop.app.HavenoApp

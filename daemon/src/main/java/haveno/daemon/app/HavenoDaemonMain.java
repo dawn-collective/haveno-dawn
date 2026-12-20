@@ -27,6 +27,7 @@ import haveno.core.api.AccountServiceListener;
 import haveno.core.app.ConsoleInput;
 import haveno.core.app.CoreModule;
 import haveno.core.app.HavenoHeadlessAppMain;
+import haveno.core.xmr.wallet.XmrWalletService;
 import haveno.daemon.grpc.GrpcServer;
 import lombok.extern.slf4j.Slf4j;
 
@@ -43,6 +44,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class HavenoDaemonMain extends HavenoHeadlessAppMain {
 
     private GrpcServer grpcServer;
+    private volatile ConsoleInput loginReader;
 
     public static void main(String[] args) {
         var keepRunning = true;
@@ -72,6 +74,15 @@ public class HavenoDaemonMain extends HavenoHeadlessAppMain {
     /////////////////////////////////////////////////////////////////////////////////////
     // First synchronous execution tasks
     /////////////////////////////////////////////////////////////////////////////////////
+
+    @Override
+    protected int doExecute() {
+        if (config.apiPassword == null || config.apiPassword.isBlank()) {
+            System.err.println("error: Cannot start the gRPC API with an empty apiPassword; set --apiPassword to a strong secret");
+            System.exit(EXIT_FAILURE);
+        }
+        return super.doExecute();
+    }
 
     @Override
     protected void configUserThread() {
@@ -128,6 +139,7 @@ public class HavenoDaemonMain extends HavenoHeadlessAppMain {
 
     @Override
     public void gracefulShutDown(ResultHandler resultHandler, boolean exit) {
+        if (loginReader != null) loginReader.cancel(); // a pending login must not read input meant for a restarted daemon
         if (grpcServer != null) { // null if shutting down early
             grpcServer.shutdown(); // stop accepting api calls first so clients polling during a restart cannot reach the old server
             if (!exit) grpcServer.awaitTermination(); // let a delete or restore reply out before tor goes down; on exit the stop call replies after the shutdown
@@ -140,6 +152,7 @@ public class HavenoDaemonMain extends HavenoHeadlessAppMain {
      */
     @Override
     protected CompletableFuture<Boolean> loginAccount() {
+        injector.getInstance(XmrWalletService.class); // listens for automatic account creation to retain an orphaned wallet
         CompletableFuture<Boolean> opened = super.loginAccount();
 
         // Start rpc server in case login is coming in from rpc
@@ -154,9 +167,7 @@ public class HavenoDaemonMain extends HavenoHeadlessAppMain {
 
                 // Nonblocking, we need to stop if the login occurred through rpc.
                 ConsoleInput reader = new ConsoleInput(Integer.MAX_VALUE, Integer.MAX_VALUE, TimeUnit.MILLISECONDS);
-                Thread t = new Thread(() -> {
-                    interactiveLogin(reader);
-                });
+                loginReader = reader;
 
                 // Handle asynchronous account opens.
                 // Will need to also close and reopen account.
@@ -175,19 +186,21 @@ public class HavenoDaemonMain extends HavenoHeadlessAppMain {
                 // start server after the listener is registered
                 grpcServer.start();
 
-                try {
-                    // Wait until interactive login or rpc. Check one more time if account is open to close race condition.
-                    if (!accountService.isAccountOpen()) {
-                        log.info("Interactive login required");
-                        t.start();
-                        t.join();
-                    }
-                } catch (InterruptedException e) {
-                    // expected
+                // Wait off the user thread until interactive login or rpc. Check one more time if account is open to close race condition.
+                if (accountService.isAccountOpen()) {
+                    accountService.removeListener(accountListener);
+                    inputResult.complete(true);
+                } else {
+                    log.info("Interactive login required");
+                    new Thread(() -> {
+                        try {
+                            interactiveLogin(reader);
+                        } finally {
+                            accountService.removeListener(accountListener);
+                            UserThread.execute(() -> inputResult.complete(accountService.isAccountOpen()));
+                        }
+                    }, "Interactive-login").start();
                 }
-
-                accountService.removeListener(accountListener);
-                inputResult.complete(accountService.isAccountOpen());
             }
         } catch (InterruptedException | ExecutionException e) {
             inputResult.completeExceptionally(e);
@@ -237,8 +250,12 @@ public class HavenoDaemonMain extends HavenoHeadlessAppMain {
                         System.out.printf("Passwords did not match\n");
                     }
                 }
-            } catch (Exception ex) {
+            } catch (InterruptedException | CancellationException ex) {
                 log.debug(ex.getMessage());
+                return false;
+            } catch (Exception ex) {
+                log.error("Account login failed: {}", ex.getMessage(), ex);
+                System.out.printf("Account login failed: %s%n", ex.getMessage());
                 return false;
             }
         }
