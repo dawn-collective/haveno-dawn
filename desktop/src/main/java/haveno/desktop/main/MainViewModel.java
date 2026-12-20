@@ -19,6 +19,7 @@ package haveno.desktop.main;
 
 import com.google.inject.Inject;
 
+import haveno.core.update.UpdateService;
 import haveno.common.ThreadUtils;
 import haveno.common.Timer;
 import haveno.common.UserThread;
@@ -126,6 +127,7 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
     private final TradeManager tradeManager;
     private final OpenOfferManager openOfferManager;
     @Getter
+    private final UpdateService updates;
     private final Preferences preferences;
     private final PrivateNotificationManager privateNotificationManager;
     private final WalletPasswordWindow walletPasswordWindow;
@@ -172,6 +174,7 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
                          P2PService p2PService,
                          TradeManager tradeManager,
                          OpenOfferManager openOfferManager,
+                         UpdateService updates,
                          Preferences preferences,
                          PrivateNotificationManager privateNotificationManager,
                          WalletPasswordWindow walletPasswordWindow,
@@ -195,6 +198,7 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
         this.p2PService = p2PService;
         this.tradeManager = tradeManager;
         this.openOfferManager = openOfferManager;
+        this.updates = updates;
         this.preferences = preferences;
         this.privateNotificationManager = privateNotificationManager;
         this.walletPasswordWindow = walletPasswordWindow;
@@ -290,12 +294,30 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
     // After showAppScreen is set and splash screen is faded out
     void onSplashScreenRemoved() {
         isSplashScreenRemoved.set(true);
+        if (Config.baseCurrencyNetwork().isMainnet())
+            UserThread.runAfter(this::checkDawnUpdates, 3);
 
         // Delay that as we want to know what is the current path of the navigation which is set
         // in MainView showAppScreen handler
         notificationCenter.onAllServicesAndViewsInitialized();
 
         maybeShowPopupsFromQueue();
+    }
+
+    private void checkDawnUpdates() {
+        if (!preferences.hasAutoCheckForUpdatesPreference()) {
+            new Popup().information(Res.get("dawn.update.prompt"))
+                    .actionButtonText(Res.get("dawn.update.enable"))
+                    .onAction(() -> {
+                        preferences.setAutoCheckForUpdates(true);
+                        checkDawnUpdates();
+                    })
+                    .closeButtonText(Res.get("dawn.update.disable"))
+                    .onClose(() -> preferences.setAutoCheckForUpdates(false))
+                    .show();
+            return;
+        }
+        updates.check(version -> new Popup().information(Res.get("dawn.update.available", version)).show());
     }
 
     void maybeShowWelcomeWindow() {

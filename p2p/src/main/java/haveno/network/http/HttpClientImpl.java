@@ -81,6 +81,11 @@ public class HttpClientImpl implements HttpClient {
     private volatile String baseUrl;
     @Setter
     private boolean ignoreSocks5Proxy;
+    private boolean requireProxy;
+
+    public void requireProxy() {
+        requireProxy = true;
+    }
     @Getter
     private final String uid;
     private boolean hasPendingRequest;
@@ -169,7 +174,10 @@ public class HttpClientImpl implements HttpClient {
 
         try {
             Socks5Proxy socks5Proxy = getSocks5Proxy(socks5ProxyProvider);
-            if (ignoreSocks5Proxy || socks5Proxy == null || NetworkUtils.isLoopbackUrl(requestBaseUrl)) {
+            boolean direct = ignoreSocks5Proxy || socks5Proxy == null || NetworkUtils.isLoopbackUrl(requestBaseUrl);
+            if (requireProxy && (direct || socks5Proxy.resolveAddrLocally()))
+                throw new IOException("Update checks require a SOCKS proxy with remote DNS");
+            if (direct) {
                 return requestWithoutProxy(requestBaseUrl, param, httpMethod, headerKey, headerValue, gen);
             } else {
                 return doRequestWithProxy(requestBaseUrl, param, httpMethod, socks5Proxy, headerKey, headerValue, gen);

@@ -18,6 +18,7 @@
 package haveno.desktop.main.overlays.windows;
 
 import de.jensd.fx.glyphs.materialdesignicons.MaterialDesignIcon;
+import haveno.common.app.DawnConfig;
 import haveno.desktop.main.overlays.Overlay;
 import haveno.desktop.main.overlays.popups.PopupManager;
 import javafx.geometry.HPos;
@@ -42,7 +43,7 @@ public abstract class HeroInfoWindow<T extends HeroInfoWindow<T>> extends Overla
 
     protected Label headerTitle;
 
-    protected static final String MATRIX_URL = "https://matrix.to/#/#haveno:monero.social";
+    protected static final String SUPPORT_URL = DawnConfig.SUPPORT;
 
     // accent style classes; the window accent is set via addContent, per-row accents via createFeatureRow
     protected static final String ACCENT_PRIMARY = "hero-accent-primary";

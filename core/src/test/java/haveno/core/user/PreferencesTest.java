@@ -125,6 +125,19 @@ public class PreferencesTest {
     }
 
     @Test
+    public void testDawnUpdateConsent() {
+        assertFalse(preferences.hasAutoCheckForUpdatesPreference());
+        assertFalse(preferences.isAutoCheckForUpdates());
+        preferences.setAutoCheckForUpdates(false);
+        assertTrue(preferences.hasAutoCheckForUpdatesPreference());
+        assertFalse(preferences.isAutoCheckForUpdates());
+        preferences.setAutoCheckForUpdates(true);
+        assertTrue(preferences.isAutoCheckForUpdates());
+        preferences.resetDontShowAgain();
+        assertFalse(preferences.isAutoCheckForUpdates());
+    }
+
+    @Test
     public void testExplicitNativeWalletOptionAppliesBeforePreferencesAreRead() {
         assertFalse(preferences.isUseNativeXmrWallet());
         preferences.setUseNativeXmrWallet(true);

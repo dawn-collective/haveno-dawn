@@ -17,6 +17,7 @@
 
 package haveno.core.xmr.wallet;
 
+import haveno.common.app.DawnConfig;
 import haveno.common.config.Config;
 import haveno.core.trade.HavenoUtils;
 import org.bitcoinj.core.Coin;
@@ -26,10 +27,10 @@ import java.math.BigInteger;
 public class Restrictions {
 
     // configure restrictions
-    private static final double MIN_SECURITY_DEPOSIT_PCT = 0.15;
+    private static final double MIN_SECURITY_DEPOSIT_PCT = DawnConfig.MIN_DEPOSIT_PCT;
     private static final double MAX_SECURITY_DEPOSIT_PCT = 0.5;
-    private static final BigInteger MIN_TRADE_AMOUNT = HavenoUtils.xmrToAtomicUnits(0.05);
-    private static final BigInteger MIN_SECURITY_DEPOSIT = HavenoUtils.xmrToAtomicUnits(0.1);
+    private static final BigInteger MIN_TRADE_AMOUNT = HavenoUtils.xmrToAtomicUnits(DawnConfig.MIN_TRADE_XMR);
+    private static final BigInteger MIN_SECURITY_DEPOSIT = HavenoUtils.xmrToAtomicUnits(DawnConfig.MIN_DEPOSIT_XMR);
     private static final int MAX_EXTRA_INFO_LENGTH = 1500;
     private static final int MAX_OFFERS_WITH_SHARED_FUNDS = 15;
 

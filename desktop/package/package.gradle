@@ -1,7 +1,6 @@
 import org.apache.tools.ant.taskdefs.condition.Os
 
 import java.time.LocalDateTime
-import java.util.regex.Pattern
 
 task jpackageSanityChecks {
     description = 'Interactive sanity checks on the version of the code that will be packaged'
@@ -258,7 +257,7 @@ task packageInstallers {
 
         //String appDescription = 'A decentralized monero exchange network.'
         String appCopyright = '© 2026 Haveno'
-        String appNameAndVendor = 'Haveno'
+        String appNameAndVendor = 'Haveno-dawn'
 
         String commonOpts = new String(
                 // Generic options
@@ -277,7 +276,7 @@ task packageInstallers {
                         " --main-jar ${mainJarName}" +
                         " --main-class haveno.desktop.app.HavenoAppMain" +
                         rootProject.ext.havenoDesktopJpackageOpts +
-                        " --arguments --baseCurrencyNetwork=XMR_STAGENET"
+                        " --arguments --baseCurrencyNetwork=XMR_MAINNET"
                 // Note: -Djdk.module.illegalAccess=deny breaks Guice reflection (UI won't load)
         )
 
@@ -306,7 +305,7 @@ task packageInstallers {
                     " --icon ${project(':desktop').projectDir}/package/linux/icon.png" +
                             // This defines the first part of the resulting packages (the application name)
                             // deb requires lowercase letters, therefore the application name is written in lowercase
-                            " --linux-package-name haveno" +
+                            " --linux-package-name haveno-dawn" +
 
                             // This represents the linux package version (revision)
                             // By convention, this is part of the deb/rpm package names, in addition to the software version
@@ -347,7 +346,7 @@ task packageInstallers {
 
             String osKey = getJavaBinariesDownloadURLs.property('osKey')
 
-            File appDir = new File("${jpackageTempDir}/Haveno")
+            File appDir = new File("${jpackageTempDir}/${appNameAndVendor}")
             File templateAppDir = new File("${project(':desktop').projectDir}/package/linux/Haveno.AppDir")
             File jpackDir = appDir
 
@@ -383,11 +382,11 @@ task packageInstallers {
 
                 project.exec {
                     workingDir appDir
-                    commandLine 'ln', '-s', 'bin/Haveno', 'AppRun'
+                    commandLine 'ln', '-s', "bin/${appNameAndVendor}", 'AppRun'
                 }
 
                 project.exec {
-                    commandLine "${AppImageToolBinary}", appDir, "${binariesFolderPath}/haveno_${appVersion}.AppImage"
+                    commandLine "${AppImageToolBinary}", appDir, "${binariesFolderPath}/haveno-dawn_${appVersion}.AppImage"
                 }
             } else {
                 println "Your platform does not support AppImageTool ${AppImageToolVersion}"
@@ -407,28 +406,17 @@ task packageInstallers {
 
 
             // Define Flatpak-related properties
-            String flatpakManifestFile = 'package/linux/exchange.haveno.Haveno.yml'
+            String flatpakManifestFile = 'package/linux/exchange.haveno.Haveno-dawn.yml'
             String linuxDir = 'package/linux'
             String flatpakOutputDir = 'package/linux/build'
             String flatpakExportDir = "${binariesFolderPath}/fpexport"
-            String flatpakBundleFile = "${binariesFolderPath}/haveno.flatpak"
-
-            // Read the default app name from the HavenoExecutable.java file
-            def filer = file('../core/src/main/java/haveno/core/app/HavenoExecutable.java')
-            def content = filer.text
-            def matcher = Pattern.compile(/public static final String DEFAULT_APP_NAME = "(.*?)";/).matcher(content)
-            def defaultAppName = "Haveno"
-            if (matcher.find()) {
-                defaultAppName = matcher.group(1)
-            } else {
-                throw new GradleException("DEFAULT_APP_NAME not found in HavenoExecutable.java")
-            }
+            String flatpakBundleFile = "${binariesFolderPath}/haveno-dawn.flatpak"
 
             // Copy the manifest to a new tmp one in the same place
             // and add a --filesystem=.local/share/${name} to the flatpak manifest
             def manifest = file(flatpakManifestFile)
             def newManifest = file('exchange.haveno.Haveno.yaml')
-            newManifest.write(manifest.text.replace("- --share=network", "- --share=network\n  - --filesystem=~/.local/share/${defaultAppName}:create"))
+            newManifest.write(manifest.text.replace("- --share=network", "- --share=network\n  - --filesystem=~/.local/share/${appNameAndVendor}:create"))
             flatpakManifestFile = 'exchange.haveno.Haveno.yaml'
 
             // Command to build the Flatpak
@@ -443,7 +431,7 @@ task packageInstallers {
 
             // Command to create the Flatpak bundle
             exec {
-                commandLine 'flatpak', 'build-bundle', flatpakExportDir, flatpakBundleFile, 'exchange.haveno.Haveno', '--runtime-repo=https://flathub.org/repo/flathub.flatpakrepo'
+                commandLine 'flatpak', 'build-bundle', flatpakExportDir, flatpakBundleFile, 'exchange.haveno.Haveno-dawn', '--runtime-repo=https://flathub.org/repo/flathub.flatpakrepo'
             }
 
             // delete the flatpak build directory

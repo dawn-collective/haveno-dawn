@@ -32,7 +32,7 @@ public class Version {
     // 1st digit: Mandatory protocol or consensus changes from upstream.
     // 2nd digit: Non-mandatory updates, patches, or minor improvements from upstream.
     // 3rd digit: Network-specific builds. This is reserved for forks and is never set by upstream.
-    public static final String VERSION = "1.14.0";
+    public static final String VERSION = "1.14.1";
 
     // Increment when the user agreement changes, independently of the application version.
     public static final int TAC_VERSION = 2;
@@ -121,7 +121,7 @@ public class Version {
 
     // The version no. for the objects sent over the network. A change will break the serialization of old objects.
     // If objects are used for both network and database the network version is applied.
-    public static final String P2P_NETWORK_VERSION = "A";
+    public static final String P2P_NETWORK_VERSION = DawnConfig.NETWORK;
 
     // The version no. of the serialized data stored to disc. A change will break the serialization of old objects.
     // VERSION = 0.5.0 -> LOCAL_DB_VERSION = 1

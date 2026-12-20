@@ -1,3 +1,9 @@
+# Haveno-dawn 1.14.1 integration candidate
+
+This development branch combines Haveno v1.14.0 and the Dawn v1.6.0 network configuration. It does not establish that the paused Dawn network has resumed. Installers default to mainnet. Use isolated test profiles only.
+
+See [Dawn build and update instructions](docs/dawn-sync.md). The following project information describes upstream Haveno.
+
 <div align="center">
   <img src="https://raw.githubusercontent.com/haveno-dex/haveno-meta/721e52919b28b44d12b6e1e5dac57265f1c05cda/logo/haveno_logo_landscape.svg" alt="Haveno logo">
 

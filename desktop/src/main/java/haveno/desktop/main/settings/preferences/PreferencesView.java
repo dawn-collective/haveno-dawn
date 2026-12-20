@@ -122,7 +122,7 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
 
     private ToggleButton showOwnOffersInOfferBook, useAnimations, useDarkMode, useSoftwareRendering, sortMarketCurrenciesNumerically,
             avoidStandbyMode, autoCompleteTrades, useSoundForNotifications, useNativeXmrWallet, useCustomFee, autoConfirmXmrToggle, hideNonAccountPaymentMethodsToggle, denyApiTakerToggle,
-            notifyOnPreReleaseToggle;
+            notifyOnPreReleaseToggle, autoCheckForUpdatesToggle;
     private int gridRow = 0;
     private int displayCurrenciesGridRowIndex = 0;
     private GridPane optionsGridPane, currenciesGridPane;
@@ -620,7 +620,7 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
     }
 
     private void initializeDisplayOptions() {
-        TitledGroupBg titledGroupBg = addTitledGroupBg(optionsGridPane, ++gridRow, 7, Res.get("setting.preferences.displayOptions"), Layout.GROUP_DISTANCE);
+        TitledGroupBg titledGroupBg = addTitledGroupBg(optionsGridPane, ++gridRow, 8, Res.get("setting.preferences.displayOptions"), Layout.GROUP_DISTANCE);
         GridPane.setColumnSpan(titledGroupBg, 1);
 
         showOwnOffersInOfferBook = addSlideToggleButton(optionsGridPane, gridRow, Res.get("setting.preferences.showOwnOffers"), Layout.FIRST_ROW_AND_GROUP_DISTANCE + 10);
@@ -631,6 +631,7 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
         useSoftwareRendering = addSlideToggleButtonWithInfo(optionsGridPane, ++gridRow,
                 Res.get("setting.preferences.useSoftwareRendering"), Res.get("setting.preferences.useSoftwareRendering.info"));
         //denyApiTakerToggle = addSlideToggleButton(optionsGridPane, ++gridRow, Res.get("setting.preferences.denyApiTaker")); // TODO: re-enable?
+        autoCheckForUpdatesToggle = addSlideToggleButton(optionsGridPane, ++gridRow, Res.get("dawn.update.toggle"));
         //notifyOnPreReleaseToggle = addSlideToggleButton(optionsGridPane, ++gridRow, Res.get("setting.preferences.notifyOnPreRelease"));
         resetDontShowAgainButton = addButton(optionsGridPane, ++gridRow, Res.get("setting.preferences.resetAllFlags"), 12);
         resetDontShowAgainButton.getStyleClass().add("compact-button");
@@ -911,6 +912,8 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
         //denyApiTakerToggle.setSelected(preferences.isDenyApiTaker());
         //denyApiTakerToggle.setOnAction(e -> preferences.setDenyApiTaker(denyApiTakerToggle.isSelected()));
 
+        autoCheckForUpdatesToggle.setSelected(preferences.isAutoCheckForUpdates());
+        autoCheckForUpdatesToggle.setOnAction(e -> preferences.setAutoCheckForUpdates(autoCheckForUpdatesToggle.isSelected()));
         //notifyOnPreReleaseToggle.setSelected(preferences.isNotifyOnPreRelease());
         //notifyOnPreReleaseToggle.setOnAction(e -> preferences.setNotifyOnPreRelease(notifyOnPreReleaseToggle.isSelected()));
 
@@ -1011,6 +1014,7 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
         sortMarketCurrenciesNumerically.setOnAction(null);
         hideNonAccountPaymentMethodsToggle.setOnAction(null);
         //denyApiTakerToggle.setOnAction(null);
+        autoCheckForUpdatesToggle.setOnAction(null);
         //notifyOnPreReleaseToggle.setOnAction(null);
         showOwnOffersInOfferBook.setOnAction(null);
         resetDontShowAgainButton.setOnAction(null);

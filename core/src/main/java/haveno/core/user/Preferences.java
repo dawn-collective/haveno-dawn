@@ -469,6 +469,20 @@ public final class Preferences implements PersistedDataHost, BridgeAddressProvid
         dontShowAgainMapAsObservable.put(key, dontShowAgain);
     }
 
+    private static final String DAWN_UPDATE_KEY = "auto_update_enabled";
+
+    public boolean hasAutoCheckForUpdatesPreference() {
+        return prefPayload.getDontShowAgainMap().containsKey(DAWN_UPDATE_KEY);
+    }
+
+    public boolean isAutoCheckForUpdates() {
+        return Boolean.TRUE.equals(prefPayload.getDontShowAgainMap().get(DAWN_UPDATE_KEY));
+    }
+
+    public void setAutoCheckForUpdates(boolean enabled) {
+        dontShowAgain(DAWN_UPDATE_KEY, enabled);
+    }
+
     public void resetDontShowAgain() {
         prefPayload.getDontShowAgainMap().clear();
         dontShowAgainMapAsObservable.clear();

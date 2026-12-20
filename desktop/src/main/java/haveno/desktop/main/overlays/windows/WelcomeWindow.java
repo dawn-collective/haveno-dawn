@@ -68,7 +68,7 @@ public class WelcomeWindow extends HeroInfoWindow<WelcomeWindow> {
                 ACCENT_PURPLE,
                 Res.get("welcomeWindow.support.title"),
                 Res.get("welcomeWindow.support.body"),
-                Res.get("welcomeWindow.support.link"), MATRIX_URL));
+                Res.get("welcomeWindow.support.link"), SUPPORT_URL));
 
         if (isTestInstance) {
             HBox callout = createWarningCallout(Res.get("welcomeWindow.stagenet.warning"));

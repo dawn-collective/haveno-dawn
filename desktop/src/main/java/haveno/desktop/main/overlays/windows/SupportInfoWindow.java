@@ -53,6 +53,6 @@ public class SupportInfoWindow extends HeroInfoWindow<SupportInfoWindow> {
                         ACCENT_ORANGE,
                         Res.get("supportInfoWindow.community.title"),
                         Res.get("supportInfoWindow.community.body"),
-                        Res.get("supportInfoWindow.community.link"), MATRIX_URL));
+                        Res.get("supportInfoWindow.community.link"), SUPPORT_URL));
     }
 }

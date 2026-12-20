@@ -53,6 +53,6 @@ public class TradeFeedbackWindow extends HeroInfoWindow<TradeFeedbackWindow> {
                         ACCENT_PURPLE,
                         Res.get("tradeFeedbackWindow.support.title"),
                         Res.get("tradeFeedbackWindow.support.body"),
-                        Res.get("tradeFeedbackWindow.support.link"), MATRIX_URL));
+                        Res.get("tradeFeedbackWindow.support.link"), SUPPORT_URL));
     }
 }

@@ -5,22 +5,22 @@
         <!-- See: https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html -->
 
         <key>CFBundleVersion</key>
-        <string>1.14.0</string>
+        <string>1.14.1</string>
 
         <key>CFBundleShortVersionString</key>
-        <string>1.14.0</string>
+        <string>1.14.1</string>
 
         <key>CFBundleExecutable</key>
-        <string>Haveno</string>
+        <string>Haveno-dawn</string>
 
         <key>CFBundleName</key>
-        <string>Haveno</string>
+        <string>Haveno-dawn</string>
 
         <key>CFBundleIdentifier</key>
-        <string>io.haveno.CAT</string>
+        <string>io.haveno-dawn.CAT</string>
 
         <key>CFBundleIconFile</key>
-        <string>Haveno.icns</string>
+        <string>Haveno-dawn.icns</string>
 
         <key>LSApplicationCategoryType</key>
         <string>public.app-category.finance</string>

@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>exchange.haveno.Haveno</id>
-  <!-- <icon type="stock">exchange.haveno.Haveno</icon> -->
-  <launchable type="desktop-id">exchange.haveno.Haveno.desktop</launchable>
-  <name>Haveno</name>
+  <id>exchange.haveno.Haveno-dawn</id>
+  <!-- <icon type="stock">exchange.haveno.Haveno-dawn</icon> -->
+  <launchable type="desktop-id">exchange.haveno.Haveno-dawn.desktop</launchable>
+  <name>Haveno-dawn</name>
   <summary>Decentralized P2P exchange built on Monero and Tor</summary>
   <categories>
     <category>Office</category>
@@ -51,7 +51,7 @@
     <name>woodser</name>
   </developer>
   <url type="homepage">https://haveno.exchange</url>
-  <url type="bugtracker">https://github.com/haveno-dex/haveno/issues</url>
+  <url type="bugtracker">https://github.com/dawn-collective/haveno-dawn/issues</url>
   <content_rating type="oars-1.1">
     <content_attribute id="social-chat">moderate</content_attribute>
     <content_attribute id="social-info">moderate</content_attribute>
@@ -60,6 +60,7 @@
   </content_rating>
 
   <releases>
+    <release version="1.14.1" date="2026-12-20"/>
     <release version="1.14.0" date="2026-11-28"/>
   </releases>
 </component>

@@ -37,6 +37,7 @@ package haveno.core.app;
 import com.google.inject.Guice;
 import com.google.inject.Injector;
 
+import haveno.common.app.DawnConfig;
 import haveno.common.ThreadUtils;
 import haveno.common.UserThread;
 import haveno.common.app.AppModule;
@@ -87,7 +88,7 @@ public abstract class HavenoExecutable implements GracefulShutDownHandler, Haven
 
     // TODO: regular expression is used to parse application name for the flatpak manifest, a more stable approach would be nice
     // Don't edit the next line unless you're only editing in between the quotes.
-    public static final String DEFAULT_APP_NAME = "Haveno";
+    public static final String DEFAULT_APP_NAME = DawnConfig.APP_NAME;
 
     public static final int EXIT_SUCCESS = 0;
     public static final int EXIT_FAILURE = 1;
