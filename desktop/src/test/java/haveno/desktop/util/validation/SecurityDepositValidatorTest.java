@@ -44,8 +44,8 @@ public class SecurityDepositValidatorTest {
 
     @Test
     public void testValidate() {
-        assertFalse(validator.validate("14.99").isValid);
-        assertTrue(validator.validate("15.00").isValid);
+        assertFalse(validator.validate("4.99").isValid);
+        assertTrue(validator.validate("5.00").isValid);
         assertTrue(validator.validate("30.00").isValid);
         assertTrue(validator.validate("50.00").isValid);
         assertFalse(validator.validate("50.01").isValid);

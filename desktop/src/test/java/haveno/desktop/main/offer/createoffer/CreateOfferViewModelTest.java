@@ -298,14 +298,14 @@ public class CreateOfferViewModelTest {
 
     @Test
     public void testSecurityDepositLocksOnlyWhenPercentIsIrrelevant() {
-        model.amount.set("0.1");
+        model.amount.set("0.03");
         assertTrue(model.isMinSecurityDeposit.get());
 
         // floor equals the 50% max: no editable room, still locked
-        model.amount.set("0.2");
+        model.amount.set("0.04");
         assertTrue(model.isMinSecurityDeposit.get());
 
-        model.amount.set("1");
+        model.amount.set("0.05");
         assertFalse(model.isMinSecurityDeposit.get());
     }
 
@@ -317,13 +317,13 @@ public class CreateOfferViewModelTest {
         when(otherAccount.getPaymentMethod()).thenReturn(PaymentMethod.ZELLE);
 
         model.amount.set("1");
-        assertEquals("15.00", model.securityDeposit.get());
-        assertEquals("0.15 XMR", model.getSecurityDepositWithCode());
+        assertEquals("5.00", model.securityDeposit.get());
+        assertEquals("0.05 XMR", model.getSecurityDepositWithCode());
 
         model.onPaymentAccountSelected(otherAccount);
         assertEquals(otherAccount, model.getPaymentAccount());
-        assertEquals("15.00", model.securityDeposit.get());
-        assertEquals("0.15 XMR", model.getSecurityDepositWithCode());
+        assertEquals("5.00", model.securityDeposit.get());
+        assertEquals("0.05 XMR", model.getSecurityDepositWithCode());
 
         model.securityDeposit.set("25");
         assertEquals("0.25 XMR", model.getSecurityDepositWithCode());
@@ -337,18 +337,19 @@ public class CreateOfferViewModelTest {
     @Test
     public void testSecurityDepositKeepsPercentWhenFloorApplies() {
         model.amount.set("1");
-        assertEquals("15.00", model.securityDeposit.get());
+        assertEquals("5.00", model.securityDeposit.get());
 
-        // floor (0.1 XMR = 20%) binds in the data model without raising the displayed percent
-        model.amount.set("0.5");
+        // floor (0.02 XMR = 10%) binds in the data model without raising the displayed percent
+        model.amount.set("0.2");
         assertFalse(model.isMinSecurityDeposit.get());
-        assertEquals("15.00", model.securityDeposit.get());
+        assertEquals("5.00", model.securityDeposit.get());
+        assertEquals("0.02 XMR", model.getSecurityDepositWithCode());
     }
 
     @Test
     public void testMinSecurityDepositMessage() {
-        // floor overrides 15% of 0.5: note shown
-        model.amount.set("0.5");
+        // floor overrides 5% of 0.2: note shown
+        model.amount.set("0.2");
         assertEquals(Res.get("createOffer.minSecurityDepositApplied",
                 HavenoUtils.formatXmr(Restrictions.getMinSecurityDeposit(), true)), model.minSecurityDepositMessage.get());
 
@@ -357,17 +358,17 @@ public class CreateOfferViewModelTest {
         assertEquals("", model.minSecurityDepositMessage.get());
 
         // locked state shows the min in the field itself: no note
-        model.amount.set("0.2");
+        model.amount.set("0.04");
         assertEquals("", model.minSecurityDepositMessage.get());
     }
 
     @Test
     public void testSecurityDepositLabelTracksLockedState() {
-        model.amount.set("0.2");
+        model.amount.set("0.04");
         assertEquals(Res.get("createOffer.minSecurityDepositUsed"), model.securityDepositLabel.get());
 
         // floor still binds in the data model, but the field holds an editable percent
-        model.amount.set("0.5");
+        model.amount.set("0.2");
         assertNotEquals(Res.get("createOffer.minSecurityDepositUsed"), model.securityDepositLabel.get());
     }
 

@@ -123,15 +123,15 @@ public class DuplicateOfferViewModelTest {
 
     @Test
     public void testActivateKeepsSecurityDepositPercentWhileMinDepositLocksField() {
-        // the 0.1 XMR minimum deposit is 50% of 0.2 XMR, so the field is locked while the copied percent is set
+        // the 0.02 XMR minimum deposit is 50% of 0.04 XMR, so the field is locked while the copied percent is set
         OfferPayload payload = mock(OfferPayload.class);
         when(payload.getDirection()).thenReturn(OfferDirection.BUY);
         when(payload.getBaseCurrencyCode()).thenReturn("XMR");
         when(payload.getCounterCurrencyCode()).thenReturn("USD");
         when(payload.getPaymentMethodId()).thenReturn("SEPA");
         when(payload.getPrice()).thenReturn(Price.parse("USD", "300").getValue());
-        when(payload.getAmount()).thenReturn(HavenoUtils.xmrToAtomicUnits(0.2).longValueExact());
-        when(payload.getMinAmount()).thenReturn(HavenoUtils.xmrToAtomicUnits(0.2).longValueExact());
+        when(payload.getAmount()).thenReturn(HavenoUtils.xmrToAtomicUnits(0.04).longValueExact());
+        when(payload.getMinAmount()).thenReturn(HavenoUtils.xmrToAtomicUnits(0.04).longValueExact());
         when(payload.getSellerSecurityDepositPct()).thenReturn(0.3);
         when(payload.getMaxSellerSecurityDeposit()).thenReturn(Restrictions.getMinSecurityDeposit());
 
