@@ -23,7 +23,6 @@ import de.jensd.fx.glyphs.fontawesome.FontAwesomeIcon;
 import de.jensd.fx.glyphs.materialdesignicons.MaterialDesignIcon;
 import haveno.common.UserThread;
 import haveno.common.app.DevEnv;
-import haveno.common.util.Tuple3;
 import haveno.core.account.sign.SignedWitnessService;
 import haveno.core.account.witness.AccountAgeWitnessService;
 import haveno.core.alert.PrivateNotificationManager;
@@ -47,9 +46,9 @@ import haveno.desktop.components.AccountStatusTooltipLabel;
 import haveno.desktop.components.AutoTooltipButton;
 import haveno.desktop.components.AutoTooltipLabel;
 import haveno.desktop.components.AutoTooltipTableColumn;
-import haveno.desktop.components.AutoTooltipTextField;
 import haveno.desktop.components.AutocompleteComboBox;
 import haveno.desktop.components.ColoredDecimalPlacesWithZerosText;
+import haveno.desktop.components.FilterTextField;
 import haveno.desktop.components.HyperlinkWithIcon;
 import haveno.desktop.components.InfoAutoTooltipLabel;
 import haveno.desktop.components.PeerInfoIconTrading;
@@ -57,15 +56,13 @@ import haveno.desktop.main.MainView;
 import haveno.desktop.main.account.AccountView;
 import haveno.desktop.main.account.content.cryptoaccounts.CryptoAccountsView;
 import haveno.desktop.main.account.content.traditionalaccounts.TraditionalAccountsView;
-import haveno.desktop.main.funds.FundsView;
-import haveno.desktop.main.funds.withdrawal.WithdrawalView;
 import haveno.desktop.main.offer.OfferView;
 import haveno.desktop.main.offer.OfferViewUtil;
 import haveno.desktop.main.overlays.popups.Popup;
+import haveno.desktop.main.overlays.windows.RemoveOfferWindow;
 import haveno.desktop.main.overlays.windows.OfferDetailsWindow;
 import haveno.desktop.main.portfolio.PortfolioView;
 import haveno.desktop.main.portfolio.editoffer.EditOfferView;
-import haveno.desktop.util.FormBuilder;
 import haveno.desktop.util.GUIUtil;
 import haveno.network.p2p.NodeAddress;
 import javafx.beans.property.ReadOnlyObjectWrapper;
@@ -80,6 +77,7 @@ import javafx.geometry.VPos;
 import javafx.scene.AccessibleRole;
 import javafx.scene.Node;
 import javafx.scene.canvas.Canvas;
+import javafx.scene.control.ButtonBase;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.ContentDisplay;
 import javafx.scene.control.Label;
@@ -91,6 +89,7 @@ import javafx.scene.control.TableView;
 import javafx.scene.control.ToggleButton;
 import javafx.scene.control.Tooltip;
 import javafx.scene.image.ImageView;
+import javafx.scene.input.MouseButton;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
@@ -100,17 +99,16 @@ import javafx.scene.text.Text;
 import javafx.scene.text.TextAlignment;
 import javafx.util.Callback;
 import javafx.util.StringConverter;
+import org.apache.commons.lang3.StringUtils;
 import org.fxmisc.easybind.EasyBind;
 import org.fxmisc.easybind.Subscription;
 import org.fxmisc.easybind.monadic.MonadicBinding;
-import org.jetbrains.annotations.NotNull;
 
 import java.math.BigInteger;
 import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-
-import static haveno.desktop.util.FormBuilder.addTopLabelAutoToolTipTextField;
 
 abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewModel> extends ActivatableViewAndModel<R, M> {
 
@@ -123,9 +121,10 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
     private final SignedWitnessService signedWitnessService;
 
     protected AutocompleteComboBox<TradeCurrency> currencyComboBox;
+    private Map<String, Integer> currencyOfferCounts;
     private AutocompleteComboBox<PaymentMethod> paymentMethodComboBox;
     private AutoTooltipButton createOfferButton;
-    private AutoTooltipTextField filterInputField;
+    private FilterTextField filterInputField;
     private ToggleButton matchingOffersToggleButton;
     private ToggleButton noDepositOffersToggleButton;
     private ToggleButton privateOffersToggleButton;
@@ -137,16 +136,16 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
     private AutoTooltipTableColumn<OfferBookListItem, OfferBookListItem> signingStateColumn;
     private AutoTooltipTableColumn<OfferBookListItem, OfferBookListItem> avatarColumn;
     private TableView<OfferBookListItem> tableView;
+    private Offer pendingOffer;
 
     private int gridRow = 0;
     private Label nrOfOffersLabel;
     private ListChangeListener<OfferBookListItem> offerListListener;
     private ChangeListener<Number> priceFeedUpdateCounterListener;
     private Subscription currencySelectionSubscriber;
-    private Subscription filterTextHidesOffersSubscriber;
+    private Subscription filtersHideOffersSubscriber;
     private static final int SHOW_ALL = 0;
     private Label disabledCreateOfferButtonTooltip;
-    protected VBox currencyComboBoxContainer;
 
     ///////////////////////////////////////////////////////////////////////////////////////////
     // Constructor, lifecycle
@@ -176,24 +175,25 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
         root.setPadding(new Insets(15, 15, 5, 15));
 
         HBox offerToolsBox = new HBox();
-        offerToolsBox.setAlignment(Pos.BOTTOM_LEFT);
+        offerToolsBox.setAlignment(Pos.CENTER_LEFT);
+        offerToolsBox.setFillHeight(false); // the filters stay shorter than the create offer button
+        offerToolsBox.setMinHeight(Region.USE_PREF_SIZE); // a short window never squeezes the row
         offerToolsBox.setSpacing(10);
         offerToolsBox.setPadding(new Insets(0, 0, 0, 0));
 
-        Tuple3<VBox, Label, AutocompleteComboBox<TradeCurrency>> currencyBoxTuple = FormBuilder.addTopLabelAutocompleteComboBox(
-                Res.get("offerbook.filterByCurrency"));
-        currencyComboBoxContainer = currencyBoxTuple.first;
-        currencyComboBox = currencyBoxTuple.third;
-        currencyComboBox.setPrefWidth(250);
-        currencyComboBox.setMinWidth(150);
-        currencyComboBox.getStyleClass().add("input-with-border");
+        currencyComboBox = new AutocompleteComboBox<>();
+        currencyComboBox.setFitToValue(80);
+        currencyComboBox.setMinWidth(Region.USE_PREF_SIZE); // never clip the code
+        currencyComboBox.getStyleClass().addAll("input-with-border", "filter-pill");
+        currencyComboBox.setEditorGraphic(GUIUtil::getCurrencyPillGraphic);
+        Accessibility.setHelp(currencyComboBox, Res.get("offerbook.filterByCurrency"));
 
-        Tuple3<VBox, Label, AutocompleteComboBox<PaymentMethod>> paymentBoxTuple = FormBuilder.addTopLabelAutocompleteComboBox(
-                Res.get("offerbook.filterByPaymentMethod"));
-        paymentMethodComboBox = paymentBoxTuple.third;
-        paymentMethodComboBox.setPrefWidth(250);
-        paymentMethodComboBox.setMinWidth(150);
-        paymentMethodComboBox.getStyleClass().add("input-with-border");
+        paymentMethodComboBox = new AutocompleteComboBox<>();
+        paymentMethodComboBox.setFitToValue(80); // about the width of the shortest names
+        paymentMethodComboBox.setMinWidth(80);
+        paymentMethodComboBox.setMaxWidth(250);
+        paymentMethodComboBox.getStyleClass().addAll("input-with-border", "filter-pill");
+        Accessibility.setHelp(paymentMethodComboBox, Res.get("offerbook.filterByPaymentMethod"));
 
         noDepositOffersToggleButton = new ToggleButton(Res.get("offerbook.filterNoDeposit"));
         noDepositOffersToggleButton.setMinWidth(Region.USE_PREF_SIZE); // never ellipsize
@@ -224,8 +224,8 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
             }
         };
         createOfferButton.setGraphicTextGap(10);
-        createOfferButton.setPrefWidth(340); // overhangs the actions + trader columns (300) for emphasis
-        createOfferButton.setStyle("-fx-padding: 7 25 7 25;");
+        createOfferButton.setMaxWidth(340); // overhangs the actions (225) and trader (60) columns for emphasis, room permitting
+        createOfferButton.setStyle("-fx-padding: 9 25 9 25;"); // slightly taller than the filter row inputs (37px)
         disabledCreateOfferButtonTooltip = new Label("");
         disabledCreateOfferButtonTooltip.setMinSize(Region.USE_PREF_SIZE, Region.USE_PREF_SIZE);
         disabledCreateOfferButtonTooltip.setMaxSize(Region.USE_PREF_SIZE, Region.USE_PREF_SIZE);
@@ -238,15 +238,18 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
         var createOfferVBox = new VBox(createOfferButton, disabledCreateOfferButtonTooltip);
         createOfferVBox.setAlignment(Pos.BOTTOM_RIGHT);
 
-        Tuple3<VBox, Label, AutoTooltipTextField> autoToolTipTextField = addTopLabelAutoToolTipTextField("");
-        VBox filterBox = autoToolTipTextField.first;
-        filterInputField = autoToolTipTextField.third;
+        filterInputField = new FilterTextField();
         filterInputField.setPromptText(Res.get("shared.filter"));
         filterInputField.setMinWidth(80);
+        filterInputField.setPrefWidth(80);
+        filterInputField.setMaxWidth(160);
         filterInputField.getStyleClass().add("input-with-border");
+        HBox.setHgrow(filterInputField, Priority.ALWAYS); // shares spare width with the create offer button and gives it up before the filters shrink
 
-        offerToolsBox.getChildren().addAll(currencyBoxTuple.first, paymentBoxTuple.first,
-                filterBox, matchingOffersToggleButton, privateOffersToggleButton, noDepositOffersToggleButton, getSpacer(), createOfferVBox);
+        HBox.setHgrow(createOfferVBox, Priority.ALWAYS); // widens the button along with the search field, then keeps it at the right
+        HBox.setMargin(createOfferVBox, new Insets(-2, 0, -2, 0)); // the taller button overhangs the row evenly, so the filters set its height and sit as high as the market view selectors
+        offerToolsBox.getChildren().addAll(currencyComboBox, paymentMethodComboBox,
+                matchingOffersToggleButton, privateOffersToggleButton, noDepositOffersToggleButton, filterInputField, createOfferVBox);
 
         GridPane.setHgrow(offerToolsBox, Priority.ALWAYS);
         GridPane.setRowIndex(offerToolsBox, gridRow);
@@ -255,6 +258,7 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
         root.getChildren().add(offerToolsBox);
 
         tableView = new TableView<>();
+        tableView.getStyleClass().add("large-rows");
         GUIUtil.applyTableStyle(tableView);
 
         GridPane.setRowIndex(tableView, ++gridRow);
@@ -284,15 +288,30 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
 
         tableView.getSortOrder().add(priceColumn);
         tableView.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY);
+        tableView.setRowFactory(tableView -> {
+            TableRow<OfferBookListItem> row = new TableRow<>();
+            row.setOnMouseClicked(event -> {
+                if (event.getButton() != MouseButton.PRIMARY || event.getClickCount() != 2 || row.isEmpty()) return;
+                for (Node node = (Node) event.getTarget(); node != null && node != row; node = node.getParent()) {
+                    // row actions keep their own behavior
+                    if (node instanceof ButtonBase || node instanceof PeerInfoIconTrading) return;
+                }
+                Offer offer = row.getItem().getOffer();
+                if (model.isOfferBanned(offer)) return;
+                offerDetailsWindow.show(offer);
+                event.consume();
+            });
+            return row;
+        });
 
         // widen by the scrollbar width to keep a constant overhang past the take offer buttons, which shift with it
         tableView.skinProperty().addListener((observable, oldValue, newValue) -> {
             if (newValue == null) return;
             for (Node node : tableView.lookupAll(".scroll-bar")) {
                 if (node instanceof ScrollBar bar && bar.getOrientation() == Orientation.VERTICAL) {
-                    double baseWidth = createOfferButton.getPrefWidth();
+                    double baseWidth = createOfferButton.getMaxWidth();
                     ChangeListener<Object> widthUpdater = (o, oldVal, newVal) -> UserThread.execute(() ->
-                            createOfferButton.setPrefWidth(baseWidth + (bar.isVisible() ? bar.getWidth() : 0)));
+                            createOfferButton.setMaxWidth(baseWidth + (bar.isVisible() ? bar.getWidth() : 0)));
                     bar.visibleProperty().addListener(widthUpdater);
                     bar.widthProperty().addListener(widthUpdater);
                     break;
@@ -375,12 +394,12 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
     @Override
     protected void activate() {
 
-        Map<String, Integer> offerCounts = model.getOfferCounts();
-        currencyComboBox.setCellFactory(GUIUtil.getTradeCurrencyCellFactory(Res.get("shared.oneOffer"),
-                Res.get("shared.multipleOffers"),
-                offerCounts));
+        updateCurrencyCellFactory();
+        currencyComboBox.setOnShowing(e -> updateCurrencyCellFactory());
 
-        currencyComboBox.setConverter(new CurrencyStringConverter(currencyComboBox));
+        CurrencyStringConverter currencyConverter = new CurrencyStringConverter(currencyComboBox);
+        currencyComboBox.setConverter(currencyConverter);
+        currencyComboBox.setQueryFilter(query -> currency -> StringUtils.containsIgnoreCase(currencyConverter.asString(currency), query));
         currencyComboBox.getEditor().getStyleClass().add("combo-box-editor-bold");
 
         currencyComboBox.setAutocompleteItems(model.getTradeCurrencies(), model.getAllCurrencies());
@@ -410,26 +429,26 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
         noDepositOffersToggleButton.setOnAction(e -> {
             boolean selected = noDepositOffersToggleButton.isSelected();
             model.onShowNoDepositOffers(selected);
-            paymentMethodComboBox.setAutocompleteItems(model.getPaymentMethods());
-            updatePaymentMethodCellFactory();
-            updatePaymentMethodComboBoxEditor();
             if (selected && privateOffersToggleButton.isSelected()) {
                 privateOffersToggleButton.setSelected(false);
                 model.onShowPrivateOffers(false);
             }
+            paymentMethodComboBox.setAutocompleteItems(model.getPaymentMethods());
+            updatePaymentMethodCellFactory();
+            updatePaymentMethodComboBoxEditor();
         });
 
         privateOffersToggleButton.setSelected(model.showPrivateOffers);
         privateOffersToggleButton.setOnAction(e -> {
             boolean selected = privateOffersToggleButton.isSelected();
             model.onShowPrivateOffers(selected);
-            paymentMethodComboBox.setAutocompleteItems(model.getPaymentMethods());
-            updatePaymentMethodCellFactory();
-            updatePaymentMethodComboBoxEditor();
             if (selected && noDepositOffersToggleButton.isSelected()) {
                 noDepositOffersToggleButton.setSelected(false);
                 model.onShowNoDepositOffers(false);
             }
+            paymentMethodComboBox.setAutocompleteItems(model.getPaymentMethods());
+            updatePaymentMethodCellFactory();
+            updatePaymentMethodComboBoxEditor();
         });
 
         model.getOfferList().comparatorProperty().bind(tableView.comparatorProperty());
@@ -458,7 +477,7 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
 
         paymentMethodComboBox.setOnChangeConfirmed(e -> {
             if (paymentMethodComboBox.getEditor().getText().isEmpty())
-                paymentMethodComboBox.getSelectionModel().select(SHOW_ALL);
+                return;
             model.onSetPaymentMethod(paymentMethodComboBox.getSelectionModel().getSelectedItem());
             updateCurrencyComboBoxFromModel();
             updateSigningStateColumn();
@@ -492,11 +511,14 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
         currencySelectionSubscriber = currencySelectionBinding.subscribe((observable, oldValue, newValue) -> {
         });
 
-        UserThread.execute(() -> tableView.setItems(model.getOfferList()));
+        UserThread.execute(() -> {
+            tableView.setItems(model.getOfferList());
+            showPendingOffer();
+        });
 
         model.getOfferList().addListener(offerListListener);
         nrOfOffersLabel.setText(Res.get("offerbook.nrOffers", model.getOfferList().size()));
-        filterTextHidesOffersSubscriber = EasyBind.subscribe(model.filterTextHidesOffers, hides ->
+        filtersHideOffersSubscriber = EasyBind.subscribe(model.filtersHideOffers, hides ->
                 GUIUtil.updateFilterPlaceholder(tableView, hides));
 
         model.priceFeedService.updateCounterProperty().addListener(priceFeedUpdateCounterListener);
@@ -504,6 +526,15 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
         filterInputField.setOnKeyTyped(event -> {
             model.onFilterKeyTyped(filterInputField.getText());
         });
+    }
+
+    private void updateCurrencyCellFactory() {
+        Map<String, Integer> offerCounts = model.getOfferCounts();
+        if (offerCounts.equals(currencyOfferCounts)) return;
+        currencyOfferCounts = offerCounts;
+        currencyComboBox.setCellFactory(GUIUtil.getTradeCurrencyCellFactory(Res.get("shared.oneOffer"),
+                Res.get("shared.multipleOffers"),
+                currencyOfferCounts));
     }
 
     private void updatePaymentMethodCellFactory() {
@@ -540,6 +571,8 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
 
     @Override
     protected void deactivate() {
+        pendingOffer = null;
+        currencyComboBox.setOnShowing(null);
         createOfferButton.setOnAction(null);
         matchingOffersToggleButton.setOnAction(null);
         matchingOffersToggleButton.disableProperty().unbind();
@@ -557,7 +590,7 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
         model.priceFeedService.updateCounterProperty().removeListener(priceFeedUpdateCounterListener);
 
         currencySelectionSubscriber.unsubscribe();
-        filterTextHidesOffersSubscriber.unsubscribe();
+        filtersHideOffersSubscriber.unsubscribe();
     }
 
     static class CurrencyStringConverter extends StringConverter<TradeCurrency> {
@@ -567,9 +600,12 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
             this.comboBox = comboBox;
         }
 
+        // the collapsed filter reads the currency code
         @Override
         public String toString(TradeCurrency item) {
-            return item != null ? asString(item) : "";
+            if (item == null) return "";
+            if (isSpecialShowAllItem(item)) return Res.get("offerbook.anyCurrency");
+            return isSpecialEditItem(item) ? Res.get(GUIUtil.EDIT_FLAG) : item.getCode();
         }
 
         @Override
@@ -579,16 +615,13 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
             if (query.isEmpty())
                 return null;
             return comboBox.getItems().stream().
-                    filter(item -> asString(item).equals(query)).
+                    filter(item -> toString(item).equals(query)).
                     findAny().orElse(null);
         }
 
+        // the listed name, which typing searches
         private String asString(TradeCurrency item) {
-            if (isSpecialShowAllItem(item))
-                return Res.get(GUIUtil.SHOW_ALL_FLAG);
-            if (isSpecialEditItem(item))
-                return Res.get(GUIUtil.EDIT_FLAG);
-            return item.getName() + " (" + item.getCode() + ")";
+            return isSpecialShowAllItem(item) || isSpecialEditItem(item) ? toString(item) : item.getName() + " (" + item.getCode() + ")";
         }
 
         private boolean isSpecialShowAllItem(TradeCurrency item) {
@@ -613,7 +646,8 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
 
         @Override
         public String toString(PaymentMethod item) {
-            return item != null ? asString(item) : "";
+            if (item == null) return "";
+            return isSpecialShowAllItem(item) ? Res.get("offerbook.anyPaymentMethod") : Res.get(item.getId());
         }
 
         @Override
@@ -621,24 +655,14 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
             if (comboBox.getItems().isEmpty())
                 return null;
             if (query.isEmpty())
-                return specialShowAllItem();
+                return null;
             return comboBox.getItems().stream().
-                    filter(item -> asString(item).equals(query)).
+                    filter(item -> toString(item).equals(query)).
                     findAny().orElse(null);
-        }
-
-        private String asString(PaymentMethod item) {
-            if (isSpecialShowAllItem(item))
-                return Res.get(GUIUtil.SHOW_ALL_FLAG);
-            return Res.get(item.getId());
         }
 
         private boolean isSpecialShowAllItem(PaymentMethod item) {
             return item.getId().equals(GUIUtil.SHOW_ALL_FLAG);
-        }
-
-        private PaymentMethod specialShowAllItem() {
-            return comboBox.getItems().get(SHOW_ALL);
         }
     }
 
@@ -662,7 +686,7 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
 
     public void setDirection(OfferDirection direction) {
         model.initWithDirection(direction);
-        createOfferButton.setGraphic(GUIUtil.getCurrencyIconWithBorder(Res.getBaseCurrencyCode(), 26, 1));
+        createOfferButton.setGraphic(GUIUtil.getMoneroMark());
         createOfferButton.setContentDisplay(ContentDisplay.RIGHT);
         createOfferButton.setId(direction == OfferDirection.SELL ? "sell-button-big" : "buy-button-big");
         avatarColumn.setTitle(direction == OfferDirection.SELL ? Res.get("shared.buyerUpperCase") : Res.get("shared.sellerUpperCase"));
@@ -676,6 +700,43 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
 
     public void setOfferActionHandler(OfferView.OfferActionHandler offerActionHandler) {
         model.setOfferActionHandler(offerActionHandler);
+    }
+
+    // Selects the offer and scrolls to it, relaxing the filters which hide it. Leaves the book as it is if the offer is gone.
+    public void showOffer(Offer offer) {
+        pendingOffer = offer;
+        UserThread.execute(this::showPendingOffer);
+    }
+
+    private void showPendingOffer() {
+        // the first navigation can arrive before the tab's skin attaches and activates the book
+        if (pendingOffer == null || root.getScene() == null || tableView.getItems() != model.getOfferList()) return;
+        Offer offer = pendingOffer;
+        pendingOffer = null;
+        if (findItem(model.getOfferList(), offer) == null && findItem(model.offerBook.getOfferBookListItems(), offer) != null) {
+            if (model.isMyOffer(offer)) model.preferences.setShowOwnOffersInOfferBook(true);
+            filterInputField.clear();
+            model.onFilterKeyTyped("");
+            model.onSetPaymentMethod(model.getShowAllEntryForPaymentMethod());
+            updatePaymentMethodComboBoxEditor();
+            updateSigningStateColumn();
+            // hidden toggles filter nothing here, or leave no way back
+            if (matchingOffersToggleButton.isSelected()) matchingOffersToggleButton.fire();
+            if (noDepositOffersToggleButton.isVisible() && noDepositOffersToggleButton.isSelected()) noDepositOffersToggleButton.fire();
+            if (privateOffersToggleButton.isVisible() && privateOffersToggleButton.isSelected() != offer.isPrivateOffer()) privateOffersToggleButton.fire();
+        }
+        OfferBookListItem item = findItem(model.getOfferList(), offer);
+        if (item != null) {
+            tableView.getSelectionModel().select(item);
+            tableView.scrollTo(item);
+        }
+    }
+
+    private static OfferBookListItem findItem(List<OfferBookListItem> items, Offer offer) {
+        return items.stream()
+                .filter(item -> item.getOffer().getId().equals(offer.getId()))
+                .findAny()
+                .orElse(null);
     }
 
     public void onTabSelected(boolean isSelected) {
@@ -778,6 +839,9 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
             case RESERVE_FUNDS_SPENT:
                 new Popup().warning(Res.get("offerbook.warning.reserveFundsSpent")).show();
                 break;
+            case HAS_NO_SIGNED_PAYMENT_ACCOUNT:
+                new Popup().warning(Res.get("offerbook.warning.requireSignedTaker")).show();
+                break;
             case VALID:
                 break;
             default:
@@ -804,13 +868,7 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
         if (model.isBootstrappedOrShowPopup()) {
             String key = "RemoveOfferWarning";
             if (DontShowAgainLookup.showAgain(key)) {
-                String message = Res.get("popup.warning.removeOffer");
-                new Popup().warning(message)
-                        .actionButtonText(Res.get("shared.removeOffer"))
-                        .onAction(() -> doRemoveOffer(offer))
-                        .closeButtonText(Res.get("shared.dontRemoveOffer"))
-                        .dontShowAgainId(key)
-                        .show();
+                RemoveOfferWindow.show(offer, model.hasClonedOffer(offer), () -> doRemoveOffer(offer));
             } else {
                 doRemoveOffer(offer);
             }
@@ -825,17 +883,8 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
     }
 
     private void doRemoveOffer(Offer offer) {
-        String key = "WithdrawFundsAfterRemoveOfferInfo";
         model.onRemoveOpenOffer(offer,
-                () -> {
-                    log.debug(Res.get("offerbook.removeOffer.success"));
-                    if (DontShowAgainLookup.showAgain(key))
-                        new Popup().instruction(Res.get("offerbook.withdrawFundsHint", Res.get("funds.tab.withdrawal")))
-                                .actionButtonTextWithGoTo("funds.tab.withdrawal")
-                                .onAction(() -> navigation.navigateTo(MainView.class, FundsView.class, WithdrawalView.class))
-                                .dontShowAgainId(key)
-                                .show();
-                },
+                () -> log.debug(Res.get("offerbook.removeOffer.success")),
                 (message) -> {
                     log.error(message);
                     new Popup().warning(Res.get("offerbook.removeOffer.failed", message)).show();
@@ -1066,13 +1115,14 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
 
                                     Offer offer = item.getOffer();
                                     if (model.isOfferBanned(offer)) {
-                                        setGraphic(new AutoTooltipLabel(model.getPaymentMethod(item)));
+                                        setGraphic(new AutoTooltipLabel(OfferViewUtil.getPaymentMethod(offer)));
                                     } else {
-                                        field = new HyperlinkWithIcon(model.getPaymentMethod(item));
+                                        field = new HyperlinkWithIcon(OfferViewUtil.getPaymentMethod(offer));
+                                        field.hideIcon();
                                         field.setOnAction(event -> {
                                             offerDetailsWindow.show(offer);
                                         });
-                                        field.setTooltip(new Tooltip(model.getPaymentMethodToolTip(item)));
+                                        field.setTooltip(new Tooltip(OfferViewUtil.getPaymentMethodToolTip(offer)));
                                         setGraphic(field);
                                     }
                                 } else {
@@ -1119,9 +1169,8 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
                                         setGraphic(null);
                                     } else {
                                         setText("");
-                                        String rangePrefix = item.getOffer().isRange() ? "<= " : "";
-                                        setGraphic(new ColoredDecimalPlacesWithZerosText(rangePrefix + model.formatDepositString(
-                                                deposit, item.getOffer().getAmount().longValueExact()),
+                                        setGraphic(new ColoredDecimalPlacesWithZerosText(model.formatDepositString(
+                                                deposit, item.getOffer().getAmount().longValueExact(), item.getOffer().isRange()),
                                                 GUIUtil.AMOUNT_DECIMALS_WITH_ZEROS));
                                     }
                                 } else {
@@ -1361,16 +1410,9 @@ abstract public class OfferBookView<R extends GridPane, M extends OfferBookViewM
         return column;
     }
 
-    @NotNull
-    private Region getSpacer() {
-        final Region spacer = new Region();
-        HBox.setHgrow(spacer, Priority.ALWAYS);
-        return spacer;
-    }
-
     private void updateCreateOfferButton() {
         createOfferButton.setText(Res.get("offerbook.createNewOffer",
-                model.getDirection() == OfferDirection.BUY ? Res.get("shared.buy").toUpperCase() : Res.get("shared.sell").toUpperCase(),
+                model.getDirection() == OfferDirection.BUY ? Res.get("shared.buy") : Res.get("shared.sell"),
                 getTradeCurrencyCode()));
     }
 

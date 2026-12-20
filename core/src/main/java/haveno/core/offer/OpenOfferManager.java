@@ -52,6 +52,7 @@ import haveno.common.persistence.PersistenceManager;
 import haveno.common.proto.network.NetworkEnvelope;
 import haveno.common.proto.persistable.PersistedDataHost;
 import haveno.common.util.Tuple2;
+import haveno.common.util.Utilities;
 import haveno.core.account.witness.AccountAgeWitnessService;
 import haveno.core.api.CoreContext;
 import haveno.core.api.XmrConnectionService;
@@ -73,8 +74,10 @@ import haveno.core.support.dispute.arbitration.arbitrator.ArbitratorManager;
 import haveno.core.support.dispute.mediation.mediator.MediatorManager;
 import haveno.core.trade.ClosedTradableManager;
 import haveno.core.trade.HavenoUtils;
+import haveno.core.trade.Trade;
 import haveno.core.trade.TradableList;
 import haveno.core.trade.handlers.TransactionResultHandler;
+import haveno.core.trade.messages.InitTradeRequest;
 import haveno.core.trade.protocol.TradeProtocol;
 import haveno.core.trade.statistics.TradeStatisticsManager;
 import haveno.core.user.Preferences;
@@ -99,8 +102,10 @@ import haveno.network.p2p.SendDirectMessageListener;
 import haveno.network.p2p.peers.Broadcaster;
 import haveno.network.p2p.peers.PeerManager;
 import java.math.BigInteger;
+import java.security.PublicKey;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -109,8 +114,13 @@ import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
@@ -164,12 +174,14 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
     private final FilterManager filterManager;
     private final Broadcaster broadcaster;
     private final PersistenceManager<TradableList<OpenOffer>> persistenceManager;
-    private final Map<String, OpenOffer> offersToBeEdited = new HashMap<>();
+    private final Map<String, OpenOffer> offersToBeEdited = new ConcurrentHashMap<>();
     private final TradableList<OpenOffer> openOffers = new TradableList<>();
     private final SignedOfferList signedOffers = new SignedOfferList();
     private final PersistenceManager<SignedOfferList> signedOfferPersistenceManager;
     private final Map<String, PlaceOfferProtocol> placeOfferProtocols = new HashMap<String, PlaceOfferProtocol>();
     private boolean stopped;
+    private final ExecutorService signOfferRequestExecutor = Utilities.getThreadPoolExecutor("SignOfferRequests", 1, 1, 16, 60);
+    private final Set<Tuple2<PublicKey, String>> pendingSignOfferRequests = ConcurrentHashMap.newKeySet();
     private Timer periodicRepublishOffersTimer, periodicRefreshOffersTimer, retryRepublishOffersTimer;
     @Getter
     private final ObservableList<Tuple2<OpenOffer, String>> invalidOffers = FXCollections.observableArrayList();
@@ -288,6 +300,7 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
 
     public void shutDown(@Nullable Runnable completeHandler) {
         stopped = true;
+        signOfferRequestExecutor.shutdown();
         p2PService.getPeerManager().removeListener(this);
         p2PService.removeDecryptedDirectMessageListener(this);
         xmrConnectionService.getKeyImagePoller().removeKeyImages(OPEN_OFFER_GROUP_KEY_IMAGE_ID);
@@ -336,6 +349,8 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
 
     private void shutDownThreadPool() {
         try {
+            Utilities.shutdownAndAwaitTermination(signOfferRequestExecutor, SHUTDOWN_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            pendingSignOfferRequests.clear();
             ThreadUtils.shutDown(THREAD_ID, SHUTDOWN_TIMEOUT_MS);
         } catch (Exception e) {
             log.error("Error shutting down OpenOfferManager thread pool", e);
@@ -343,21 +358,53 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
     }
 
     public void removeAllOpenOffers(@Nullable Runnable completeHandler) {
-        removeOpenOffers(getObservableList(), completeHandler);
+        removeOpenOffers(completeHandler, errorMessage -> log.warn("Error removing open offers: " + errorMessage));
     }
 
-    private void removeOpenOffers(List<OpenOffer> openOffers, @Nullable Runnable completeHandler) {
-        synchronized (openOffers) {
-            int size = openOffers.size();
-            // Copy list as we remove in the loop
-            List<OpenOffer> openOffersList = new ArrayList<>(openOffers);
-            openOffersList.forEach(openOffer -> removeOpenOffer(openOffer, () -> {
-                    }, errorMessage -> {
-                        log.warn("Error removing open offer: " + errorMessage);
-                    }));
-            if (completeHandler != null)
-                UserThread.runAfter(completeHandler, size * 200 + 500, TimeUnit.MILLISECONDS);
+    // wallet replacement requires network removal, while startup cleanup can remove offers locally
+    public void removeAllOpenOffers(@Nullable Runnable completeHandler, ErrorMessageHandler errorMessageHandler) {
+        if (!p2PService.isBootstrapped() && getOpenOffers().stream().anyMatch(openOffer ->
+                openOffer.isAvailable() || openOffer.isReserved() || openOffer.isCanceled())) {
+            errorMessageHandler.handleErrorMessage("Cannot remove published offers before the P2P network is ready");
+            return;
         }
+        removeOpenOffers(completeHandler, errorMessageHandler);
+    }
+
+    private void removeOpenOffers(@Nullable Runnable completeHandler, ErrorMessageHandler errorMessageHandler) {
+        List<OpenOffer> offers;
+        synchronized (openOffers.getList()) {
+            offers = new ArrayList<>(openOffers.getList());
+        }
+        if (offers.isEmpty()) {
+            if (completeHandler != null) completeHandler.run();
+            return;
+        }
+        AtomicInteger remaining = new AtomicInteger(offers.size());
+        List<String> failedOfferIds = Collections.synchronizedList(new ArrayList<>());
+        Runnable onRemoved = () -> {
+            if (remaining.decrementAndGet() != 0) return;
+            // allow queued removal broadcasts to propagate before replacing the wallet
+            UserThread.runAfter(() -> {
+                if (failedOfferIds.isEmpty()) {
+                    if (completeHandler != null) completeHandler.run();
+                } else {
+                    errorMessageHandler.handleErrorMessage("Offers that could not be removed: " + String.join(", ", failedOfferIds));
+                }
+            }, offers.size() * 200L + 500, TimeUnit.MILLISECONDS);
+        };
+        // wallet replacement invalidates all offers, including those reserved for trades
+        offers.forEach(openOffer -> {
+            AtomicBoolean completed = new AtomicBoolean();
+            removeOpenOfferAux(openOffer, null, true, () -> {
+                if (completed.compareAndSet(false, true)) onRemoved.run();
+            }, errorMessage -> {
+                if (!completed.compareAndSet(false, true)) return;
+                log.warn("Error removing open offer {}: {}", openOffer.getId(), errorMessage);
+                failedOfferIds.add(openOffer.getId());
+                onRemoved.run();
+            });
+        });
     }
 
 
@@ -372,11 +419,11 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
         // A basic sig check is in done also at decryption time
         NetworkEnvelope networkEnvelope = decryptedMessageWithPubKey.getNetworkEnvelope();
         if (networkEnvelope instanceof SignOfferRequest) {
-            handleSignOfferRequest((SignOfferRequest) networkEnvelope, peerNodeAddress);
+            enqueueSignOfferRequest(decryptedMessageWithPubKey, (SignOfferRequest) networkEnvelope, peerNodeAddress);
         } if (networkEnvelope instanceof SignOfferResponse) {
             handleSignOfferResponse((SignOfferResponse) networkEnvelope, peerNodeAddress);
         } else if (networkEnvelope instanceof OfferAvailabilityRequest) {
-            handleOfferAvailabilityRequest((OfferAvailabilityRequest) networkEnvelope, peerNodeAddress);
+            handleOfferAvailabilityRequest((OfferAvailabilityRequest) networkEnvelope, peerNodeAddress, decryptedMessageWithPubKey.getSignaturePubKey());
         } else if (networkEnvelope instanceof AckMessage) {
             AckMessage ackMessage = (AckMessage) networkEnvelope;
             if (ackMessage.getSourceType() == AckMessageSourceType.OFFER_MESSAGE) {
@@ -617,65 +664,128 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
     
     // Cancel and remove from offer book
     public void removeOpenOffer(OpenOffer openOffer, ResultHandler resultHandler, ErrorMessageHandler errorMessageHandler) {
-        removeOffer(openOffer.getOffer(), resultHandler, errorMessageHandler);
+        removeOpenOfferAux(openOffer, null, false, resultHandler, errorMessageHandler);
     }
 
     public void removeOffer(Offer offer, ResultHandler resultHandler, ErrorMessageHandler errorMessageHandler) {
         Optional<OpenOffer> openOfferOptional = getOpenOffer(offer.getId());
         if (openOfferOptional.isPresent()) {
-            removeOpenOfferAux(openOfferOptional.get(), resultHandler, errorMessageHandler);
+            removeOpenOffer(openOfferOptional.get(), resultHandler, errorMessageHandler);
         } else {
             String errorMsg = "Offer was not found in our list of open offers. We still try to remove it from the offerbook.";
             log.warn(errorMsg);
-            errorMessageHandler.handleErrorMessage(errorMsg);
+            if (errorMessageHandler != null) errorMessageHandler.handleErrorMessage(errorMsg);
             offerBookService.removeOffer(offer.getOfferPayload(), () -> offer.setState(Offer.State.REMOVED), null);
         }
     }
 
-    private void removeOpenOfferAux(OpenOffer openOffer,
-                                ResultHandler resultHandler,
-                                ErrorMessageHandler errorMessageHandler) {
-        log.info("Canceling and removing open offer: {}", openOffer.getId());
+    public boolean removeOpenOfferOnTradeError(Trade trade) {
+        Optional<OpenOffer> openOffer = getOpenOffer(trade.getId());
+        return openOffer.isPresent() && removeOpenOfferAux(openOffer.get(), trade, false, null, null);
+    }
+
+    private boolean removeOpenOfferAux(OpenOffer openOffer,
+                                      @Nullable Trade failingTrade,
+                                      boolean force,
+                                      ResultHandler resultHandler,
+                                      ErrorMessageHandler errorMessageHandler) {
         try {
+            // query before taking the offers lock; persisted trades can own offers reset to AVAILABLE
+            Trade owner = force || HavenoUtils.tradeManager == null ? null : HavenoUtils.tradeManager.getOpenTrade(openOffer.getId()).orElse(null);
+            String errorMessage = null;
+            boolean wasOnOfferBook = false;
+            synchronized (openOffers.getList()) {
+                if (getOpenOffer(openOffer.getId()).orElse(null) != openOffer || openOffer.getState() == OpenOffer.State.CLOSED) {
+                    errorMessage = "The offer with ID " + openOffer.getId() + " was removed or replaced, so it cannot be canceled.";
+                } else if (failingTrade != null && (owner != failingTrade || !failingTrade.isMaker() || failingTrade.isSuperseded() || failingTrade.isShutDownStarted() || !failingTrade.isInPreparation())) {
+                    errorMessage = "The offer with ID " + openOffer.getId() + " cannot be canceled by an inactive or advanced trade.";
+                } else if (!force && failingTrade == null && (openOffer.isReserved() || (owner != null && owner.isMaker() && !owner.isSuperseded() && !owner.isShutDownStarted()))) {
+                    errorMessage = "The offer with ID " + openOffer.getId() + " is reserved for a trade in progress, so it cannot be canceled.";
+                } else {
+                    wasOnOfferBook = isOnOfferBook(openOffer);
+                    openOffer.setState(OpenOffer.State.CANCELED); // claim cancellation atomically with reservation
+                }
+            }
+            if (errorMessage != null) {
+                log.warn(errorMessage);
+                if (errorMessageHandler != null) errorMessageHandler.handleErrorMessage(errorMessage);
+                return false;
+            }
+
+            return removeCanceledOpenOffer(openOffer, wasOnOfferBook, resultHandler, errorMessageHandler);
+        } catch (Throwable t) {
+            log.warn("Error canceling open offer " + openOffer.getId() + ": " + t.getMessage(), t);
+            if (errorMessageHandler != null) errorMessageHandler.handleErrorMessage("Error canceling open offer " + openOffer.getId() + ": " + t.getMessage());
+            return false;
+        }
+    }
+
+    private boolean removeCanceledOpenOffer(OpenOffer openOffer,
+                                           boolean wasOnOfferBook,
+                                           ResultHandler resultHandler,
+                                           ErrorMessageHandler errorMessageHandler) {
+        try {
+            log.info("Canceling and removing open offer: {}", openOffer.getId());
+            Runnable cancelOffer = () -> {
+                try {
+                    doCancelOffer(openOffer);
+                } catch (Throwable t) {
+                    log.warn("Error canceling open offer " + openOffer.getId(), t);
+                    if (errorMessageHandler != null) errorMessageHandler.handleErrorMessage("Error canceling open offer " + openOffer.getId() + ": " + t.getMessage());
+                    return;
+                }
+                if (resultHandler != null) resultHandler.handleResult();
+            };
             if (!offersToBeEdited.containsKey(openOffer.getId())) {
-                if (isOnOfferBook(openOffer)) {
-                    openOffer.setState(OpenOffer.State.CANCELED);
+                if (wasOnOfferBook) {
                     offerBookService.removeOffer(openOffer.getOffer().getOfferPayload(),
-                            () -> {
-                                ThreadUtils.submitToPool(() -> { // TODO: this runs off thread and then shows popup when done. should show overlay spinner until done
-                                    doCancelOffer(openOffer);
-                                    if (resultHandler != null) resultHandler.handleResult();
-                                });
-                            },
+                            () -> ThreadUtils.submitToPool(cancelOffer),
                             errorMessageHandler);
                 } else {
-                    openOffer.setState(OpenOffer.State.CANCELED);
-                    ThreadUtils.submitToPool(() -> {
-                        doCancelOffer(openOffer);
-                        if (resultHandler != null) resultHandler.handleResult();
-                    });
+                    ThreadUtils.submitToPool(cancelOffer);
                 }
             } else {
                 log.warn("Canceling offer {} which is currently in edit mode.", openOffer.getId());
                 offersToBeEdited.remove(openOffer.getId());
-                doCancelOffer(openOffer);
-                if (resultHandler != null) resultHandler.handleResult();
+                cancelOffer.run();
             }
+            return true;
         } catch (Throwable t) {
             log.warn("Error canceling open offer " + openOffer.getId() + ": " + t.getMessage(), t);
             if (errorMessageHandler != null) errorMessageHandler.handleErrorMessage("Error canceling open offer " + openOffer.getId() + ": " + t.getMessage());
+            return false;
         }
     }
 
     private void removeOpenOffersOnSpent(String keyImage) {
+        List<OpenOffer> offers = new ArrayList<>();
+        // check reservation under the offers lock so unreserve cannot miss a spent notification
         synchronized (openOffers.getList()) {
-            for (OpenOffer openOffer : new ArrayList<>(openOffers.getList())) {
+            for (OpenOffer openOffer : openOffers.getList()) {
                 if (openOffer.getState() != OpenOffer.State.CANCELED && openOffer.getState() != OpenOffer.State.RESERVED && openOffer.getOffer().getOfferPayload().getReserveTxKeyImages() != null && openOffer.getOffer().getOfferPayload().getReserveTxKeyImages().contains(keyImage)) {
-                    log.warn("Canceling open offer because reserved funds have been spent unexpectedly, offerId={}, state={}", openOffer.getId(), openOffer.getState());
-                    removeOpenOfferAux(openOffer, null, null);
+                    offers.add(openOffer);
                 }
             }
         }
+        for (OpenOffer openOffer : offers) {
+            log.warn("Canceling open offer because reserved funds have been spent unexpectedly, offerId={}, state={}", openOffer.getId(), openOffer.getState());
+            removeOpenOffer(openOffer, null, null);
+        }
+    }
+
+    public void removeOpenOfferIfSpent(OpenOffer openOffer) {
+        boolean spent;
+        synchronized (openOffers.getList()) {
+            if (getOpenOffer(openOffer.getId()).orElse(null) != openOffer || openOffer.isCanceled() || openOffer.isReserved()) return;
+            spent = hasSpentReserveOutputs(openOffer);
+        }
+        if (spent) removeOpenOffer(openOffer, null, null);
+    }
+
+    private boolean hasSpentReserveOutputs(OpenOffer openOffer) {
+        List<String> keyImages = openOffer.getOffer().getOfferPayload().getReserveTxKeyImages();
+        return keyImages != null && keyImages.stream().anyMatch(keyImage ->
+                Boolean.TRUE.equals(xmrConnectionService.getKeyImagePoller().isSpent(keyImage)));
     }
 
     public void activateOpenOffer(OpenOffer openOffer,
@@ -698,8 +808,33 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
                 log.info("Activating open offer: {}", openOffer.getId());
                 offerBookService.activateOffer(offer,
                         () -> {
-                            openOffer.setState(OpenOffer.State.AVAILABLE);
-                            applyTriggerState(openOffer);
+                            boolean removed;
+                            boolean removePublication = true;
+                            synchronized (openOffers.getList()) {
+                                OpenOffer currentOpenOffer = getOpenOffer(openOffer.getId()).orElse(null);
+                                removed = currentOpenOffer != openOffer ||
+                                        openOffer.isCanceled() || openOffer.getState() == OpenOffer.State.CLOSED;
+                                if (removed && currentOpenOffer != null && (currentOpenOffer.isAvailable() || currentOpenOffer.isReserved())) {
+                                    // a trigger-only edit can replace the offer without changing its network payload
+                                    removePublication = !Arrays.equals(currentOpenOffer.getOffer().getOfferPayload().getHash(), offer.getOfferPayload().getHash());
+                                }
+                                if (!removed && !openOffer.isReserved()) {
+                                    openOffer.setState(OpenOffer.State.AVAILABLE);
+                                    applyTriggerState(openOffer);
+                                }
+                            }
+                            if (removed) {
+                                // remove a publication that raced with cancellation or replacement
+                                String errorMessage = "The offer with ID " + openOffer.getId() + " was removed or replaced while activating.";
+                                if (removePublication) {
+                                    offerBookService.removeOffer(offer.getOfferPayload(),
+                                            () -> errorMessageHandler.handleErrorMessage(errorMessage),
+                                            removalError -> errorMessageHandler.handleErrorMessage(errorMessage + " Removing it from the offer book failed: " + removalError));
+                                } else {
+                                    errorMessageHandler.handleErrorMessage(errorMessage);
+                                }
+                                return;
+                            }
                             requestPersistence();
                             log.debug("activateOpenOffer, offerId={}", offer.getId());
                             resultHandler.handleResult();
@@ -741,7 +876,8 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
 
     private boolean isOnOfferBook(OpenOffer openOffer) {
         if (!p2PService.isBootstrapped()) return false;
-        return openOffer.isAvailable() || openOffer.isReserved();
+        // a failed removal can leave a canceled offer on the network
+        return openOffer.isAvailable() || openOffer.isReserved() || openOffer.isCanceled();
     }
 
     public void editOpenOfferStart(OpenOffer openOffer,
@@ -797,29 +933,40 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
                 synchronized (processOffersLock) {
                     synchronized (openOffers.getList()) {
 
-                        // add edited open offer
-                        editedOpenOffer = new OpenOffer(editedOffer, triggerPrice, openOffer);
-                        if (originalState == OpenOffer.State.DEACTIVATED && openOffer.isDeactivatedByTrigger()) {
-                            if (hasConflictingClone(editedOpenOffer)) {
-                                editedOpenOffer.setState(OpenOffer.State.DEACTIVATED);
-                            } else {
-                                editedOpenOffer.setState(OpenOffer.State.AVAILABLE);
-                            }
+                        // reject stale edits before copying funds that may have been released
+                        if (getOpenOffer(openOffer.getId()).orElse(null) != openOffer ||
+                                openOffer.isCanceled() || openOffer.getState() == OpenOffer.State.CLOSED) {
+                            editedOpenOffer = null;
                         } else {
-                            if (originalState == OpenOffer.State.AVAILABLE && hasConflictingClone(editedOpenOffer)) {
-                                editedOpenOffer.setState(OpenOffer.State.DEACTIVATED);
+                            // add edited open offer
+                            editedOpenOffer = new OpenOffer(editedOffer, triggerPrice, openOffer);
+                            if (originalState == OpenOffer.State.DEACTIVATED && openOffer.isDeactivatedByTrigger()) {
+                                if (hasConflictingClone(editedOpenOffer)) {
+                                    editedOpenOffer.setState(OpenOffer.State.DEACTIVATED);
+                                } else {
+                                    editedOpenOffer.setState(OpenOffer.State.AVAILABLE);
+                                }
                             } else {
-                                editedOpenOffer.setState(originalState);
+                                if (originalState == OpenOffer.State.AVAILABLE && hasConflictingClone(editedOpenOffer)) {
+                                    editedOpenOffer.setState(OpenOffer.State.DEACTIVATED);
+                                } else {
+                                    editedOpenOffer.setState(originalState);
+                                }
                             }
-                        }
-                        applyTriggerState(editedOpenOffer); // apply trigger state before adding so it's not immediately removed
-                        doAddOpenOffer(editedOpenOffer);
+                            applyTriggerState(editedOpenOffer); // apply trigger state before adding so it's not immediately removed
 
-                        // remove original open offer
-                        openOffer.getOffer().setState(Offer.State.REMOVED);
-                        openOffer.setState(OpenOffer.State.CANCELED);
-                        doRemoveOpenOffer(openOffer);
+                            // remove original open offer before adding the edited offer, which the list rejects as a duplicate if equal
+                            openOffer.getOffer().setState(Offer.State.REMOVED);
+                            openOffer.setState(OpenOffer.State.CANCELED);
+                            doRemoveOpenOffer(openOffer);
+                            doAddOpenOffer(editedOpenOffer);
+                        }
                     }
+                }
+
+                if (editedOpenOffer == null) {
+                    errorMessageHandler.handleErrorMessage("The offer with ID " + openOffer.getId() + " was canceled, closed, or replaced while editing.");
+                    return;
                 }
 
                 // check for valid arbitrator signature after editing
@@ -909,24 +1056,40 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
         doRemoveOpenOffer(openOffer);
         openOffer.setState(OpenOffer.State.CLOSED);
         xmrWalletService.resetAddressEntriesForOpenOffer(openOffer.getId());
-        offerBookService.removeOffer(openOffer.getOffer().getOfferPayload(),
-                () -> log.info("Successfully removed offer {}", openOffer.getId()),
-                log::error);
+        try {
+            offerBookService.removeOffer(openOffer.getOffer().getOfferPayload(),
+                    () -> log.info("Successfully removed offer {}", openOffer.getId()),
+                    log::error);
+        } catch (Exception e) {
+            log.warn("Error removing closed offer {} from offer book", openOffer.getId(), e);
+        }
         requestPersistence();
     }
 
-    public void reserveOpenOffer(OpenOffer openOffer) {
-        openOffer.setState(OpenOffer.State.RESERVED);
+    public boolean reserveOpenOffer(OpenOffer openOffer) {
+        synchronized (openOffers.getList()) {
+            if (getOpenOffer(openOffer.getId()).orElse(null) != openOffer || !openOffer.isAvailable()) return false;
+            openOffer.setState(OpenOffer.State.RESERVED);
+        }
         requestPersistence();
+        return true;
     }
 
     public void unreserveOpenOffer(OpenOffer openOffer) {
-        if (!openOffer.isReserved()) { // TODO: this avoids a race condition with cancelOpenOffer (e.g. on 2nd arbitrator NACK) and onProtocolInitializationError after trade initialization fails, leaving a historical tradable in state AVAILABLE
-            log.warn("Not unreserving open offer {} because it is not reserved, state={}", openOffer.getId(), openOffer.getState());
-            return;
+        boolean spent;
+        boolean wasOnOfferBook;
+        synchronized (openOffers.getList()) {
+            if (getOpenOffer(openOffer.getId()).orElse(null) != openOffer || (!openOffer.isReserved() && !openOffer.isAvailable())) return;
+            spent = hasSpentReserveOutputs(openOffer);
+            wasOnOfferBook = spent && isOnOfferBook(openOffer);
+            // claim cancellation before releasing the lock so spent offers cannot be reserved again
+            openOffer.setState(spent ? OpenOffer.State.CANCELED : OpenOffer.State.AVAILABLE);
         }
-        openOffer.setState(OpenOffer.State.AVAILABLE);
         requestPersistence();
+        if (spent) {
+            log.warn("Canceling open offer after trade error because reserved funds have been spent, offerId={}", openOffer.getId());
+            removeCanceledOpenOffer(openOffer, wasOnOfferBook, null, null);
+        }
     }
 
     public boolean hasConflictingClone(OpenOffer openOffer) {
@@ -984,6 +1147,7 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
         BigInteger unallocatedBalance = xmrWalletService.getBalance();
         for (OpenOffer openOffer : getOpenOffersWithoutClones()) {
             if (openOffer.getState() != OpenOffer.State.PENDING) continue;
+            if (openOffer.getReserveTxHash() != null) continue; // reserved funds are frozen and already excluded from balance
             if (openOffer.isReserveExactAmount()) {
                 if (!isSplitOutputFrozen(openOffer)) unallocatedBalance = unallocatedBalance.subtract(openOffer.getOffer().getAmountNeeded()); // frozen split output is already excluded from balance
             } else if (openOffer.getScheduledAmount() != null && !openOffer.getScheduledAmount().isEmpty()) {
@@ -991,15 +1155,6 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
             }
         }
         return unallocatedBalance;
-    }
-
-    public boolean hasAvailableOpenOffers() {
-        for (OpenOffer openOffer : getOpenOffers()) {
-            if (openOffer.getState() == OpenOffer.State.AVAILABLE) {
-                return true;
-            }
-        }
-        return false;
     }
 
     public List<OpenOffer> getOpenOffers() {
@@ -1274,15 +1429,14 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
                     boolean scheduledTxsAvailable = true;
                     for (MoneroTxWallet tx : xmrWalletService.getTxs(openOffer.getScheduledTxHashes())) {
                         if (tx.getHash().equals(openOffer.getSplitOutputTxHash())) continue; // split output availability is checked separately
-                        if (!tx.isLocked() && !hasSpendableAmount(tx)) {
+                        if (Boolean.TRUE.equals(tx.isFailed()) || (!tx.isLocked() && !hasSpendableAmount(tx))) {
                             scheduledTxsAvailable = false;
                             break;
                         }
                     }
                     if (!scheduledTxsAvailable) {
                         log.warn("Scheduled txs are no longer available for offer {}, rescheduling", openOffer.getId());
-                        openOffer.setScheduledAmount(null);
-                        openOffer.setScheduledTxHashes(null);
+                        setScheduledTxs(openOffers, openOffer, null, null);
                     }
                 }
 
@@ -1302,21 +1456,15 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
                         }
                     }
 
-                    // if wallet has exact available balance, try to sign and post directly
-                    if (xmrWalletService.getAvailableBalance().equals(amountNeeded)) {
-                        signAndPostOffer(openOffer, true, resultHandler, (errorMessage) -> {
-                            splitOrSchedule(splitOutputTx, openOffers, openOffer, amountNeeded, resultHandler, errorMessageHandler);
-                        });
-                        return;
-                    } else {
-                        splitOrSchedule(splitOutputTx, openOffers, openOffer, amountNeeded, resultHandler, errorMessageHandler);
-                    }
+                    // reserve directly if the wallet has exactly the funds needed and no split output, since exact funds cannot pay to split
+                    if (splitOutputTx == null && xmrWalletService.getAvailableBalance().equals(amountNeeded)) reserveAndPostOffer(openOffer, resultHandler, errorMessageHandler);
+                    else splitOrSchedule(splitOutputTx, openOffers, openOffer, amountNeeded, resultHandler, errorMessageHandler);
                 } else {
 
                     // sign and post offer if enough funds
                     boolean hasSufficientBalance = xmrWalletService.getAvailableBalance().compareTo(amountNeeded) >= 0;
                     if (hasSufficientBalance) {
-                        signAndPostOffer(openOffer, true, resultHandler, errorMessageHandler);
+                        reserveAndPostOffer(openOffer, resultHandler, errorMessageHandler);
                         return;
                     } else if (openOffer.getScheduledTxHashes() == null) {
                         scheduleWithEarliestTxs(openOffers, openOffer);
@@ -1369,9 +1517,9 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
             // get recorded split output tx
             MoneroTxWallet splitOutputTx = xmrWalletService.getTx(openOffer.getSplitOutputTxHash());
 
-            // check if split output tx is available for offer
+            // check if split output tx is available for offer, where a failed tx stays locked
             if (splitOutputTx != null) {
-                if (splitOutputTx.isLocked() || isSplitOutputAvailable(openOffers, openOffer, splitOutputTx)) return splitOutputTx;
+                if (!Boolean.TRUE.equals(splitOutputTx.isFailed()) && (splitOutputTx.isLocked() || isSplitOutputAvailable(openOffers, openOffer, splitOutputTx))) return splitOutputTx;
                 else log.warn("Split output tx is no longer available for offerId={}, txId={}", openOffer.getId(), openOffer.getSplitOutputTxHash());
             } else {
                 log.warn("Split output tx no longer exists for offerId={}, txId={}", openOffer.getId(), openOffer.getSplitOutputTxHash());
@@ -1478,8 +1626,8 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
                 setSplitOutputTx(openOffers, openOffer, null);
             }
             try {
-                splitOrScheduleAux(openOffers, openOffer, amountNeeded);
-                resultHandler.handleResult(null);
+                if (splitOrScheduleAux(openOffers, openOffer, amountNeeded)) resultHandler.handleResult(null);
+                else reserveAndPostOffer(openOffer, resultHandler, errorMessageHandler); // reserve funds directly
                 return;
             } catch (Exception e) {
                 if (openOffer.isCanceled()) {
@@ -1494,7 +1642,7 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
         } else if (!splitOutputTx.isLocked()) {
 
             // otherwise sign and post offer if split output available
-            signAndPostOffer(openOffer, true, resultHandler, errorMessageHandler);
+            reserveAndPostOffer(openOffer, resultHandler, errorMessageHandler);
             return;
         } else {
             resultHandler.handleResult(null);
@@ -1502,16 +1650,29 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
         }
     }
 
-    private void splitOrScheduleAux(List<OpenOffer> openOffers, OpenOffer openOffer, BigInteger offerReserveAmount) {
+    // split or schedule funds for the offer, returning false if the available balance covers it but not the fee to split
+    private boolean splitOrScheduleAux(List<OpenOffer> openOffers, OpenOffer openOffer, BigInteger offerReserveAmount) {
 
         // handle sufficient available balance to split output
         boolean sufficientAvailableBalance = xmrWalletService.getAvailableBalance().compareTo(offerReserveAmount) >= 0;
         if (sufficientAvailableBalance && openOffer.getSplitOutputTxHash() == null) {
             log.info("Splitting and scheduling outputs for offer {}", openOffer.getShortId());
-            splitAndSchedule(openOffers, openOffer);
+            try {
+                splitAndSchedule(openOffers, openOffer);
+            } catch (Exception e) {
+                if (!openOffer.isCanceled() && isFeeUnaffordable(e)) return false;
+                throw e;
+            }
         } else if (openOffer.getScheduledTxHashes() == null) {
             scheduleWithEarliestTxs(openOffers, openOffer);
         }
+        return true;
+    }
+
+    // wallet errors for funds which cannot also pay the mining fee
+    private static boolean isFeeUnaffordable(Exception e) {
+        String msg = String.valueOf(e.getMessage()).toLowerCase();
+        return msg.contains("not enough money") || msg.contains("not enough unlocked money") || HavenoUtils.isTxNotPossible(e);
     }
 
     private MoneroTxWallet splitAndSchedule(List<OpenOffer> openOffers, OpenOffer openOffer) {
@@ -1569,7 +1730,7 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
         BigInteger offerReserveAmount = openOffer.getOffer().getAmountNeeded();
         BigInteger scheduledAmount = BigInteger.ZERO;
         Set<MoneroTxWallet> scheduledTxs = new HashSet<MoneroTxWallet>();
-        for (MoneroTxWallet tx : xmrWalletService.getTxs()) {
+        for (MoneroTxWallet tx : xmrWalletService.getTxs(false)) {
 
             // get unscheduled spendable amount
             BigInteger spendableAmount = getUnscheduledSpendableAmount(tx, openOffers);
@@ -1587,9 +1748,16 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
         if (scheduledAmount.compareTo(offerReserveAmount) < 0) throw new RuntimeException("Not enough funds to create offer " + openOffer.getId());
 
         // schedule txs
-        openOffer.setScheduledTxHashes(scheduledTxs.stream().map(tx -> tx.getHash()).collect(Collectors.toList()));
-        openOffer.setScheduledAmount(scheduledAmount.toString());
+        setScheduledTxs(openOffers, openOffer, scheduledTxs.stream().map(tx -> tx.getHash()).collect(Collectors.toList()), scheduledAmount.toString());
         openOffer.setState(OpenOffer.State.PENDING);
+    }
+
+    // set scheduled txs of the offer and its clones, which share them
+    private void setScheduledTxs(List<OpenOffer> openOffers, OpenOffer openOffer, List<String> txHashes, String amount) {
+        for (OpenOffer groupOffer : getOpenOfferGroup(openOffers, openOffer.getGroupId())) {
+            groupOffer.setScheduledTxHashes(txHashes);
+            groupOffer.setScheduledAmount(amount);
+        }
     }
 
     private BigInteger getUnscheduledSpendableAmount(MoneroTxWallet tx, List<OpenOffer> openOffers) {
@@ -1646,7 +1814,7 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
 
     private boolean isTxScheduledByOtherOffer(List<OpenOffer> openOffers, OpenOffer openOffer, String txHash) {
         for (OpenOffer otherOffer : openOffers) {
-            if (otherOffer == openOffer) continue;
+            if (otherOffer == openOffer || (openOffer != null && openOffer.getGroupId().equals(otherOffer.getGroupId()))) continue;
             if (otherOffer.getState() != OpenOffer.State.PENDING) continue;
             if (txHash.equals(otherOffer.getSplitOutputTxHash())) return true;
             if (otherOffer.getScheduledTxHashes() != null) {
@@ -1656,6 +1824,14 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
             }
         }
         return false;
+    }
+
+    // reserve funds for the offer and post it, invalidating an offer whose funds cannot be spent to reserve it
+    private void reserveAndPostOffer(OpenOffer openOffer, TransactionResultHandler resultHandler, ErrorMessageHandler errorMessageHandler) {
+        signAndPostOffer(openOffer, true, resultHandler, (errorMessage) -> {
+            if (!openOffer.isCanceled() && String.valueOf(errorMessage).toLowerCase().contains("tx not possible")) openOffer.getOffer().setState(Offer.State.INVALID);
+            errorMessageHandler.handleErrorMessage(errorMessage);
+        });
     }
 
     private void signAndPostOffer(OpenOffer openOffer,
@@ -1689,6 +1865,7 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
                     // set offer state
                     openOffer.setScheduledTxHashes(null);
                     openOffer.setScheduledAmount(null);
+                    setScheduledTxs(getOpenOffers(), openOffer, null, null); // clones share the reserve tx
                     requestPersistence();
 
                     if (!stopped) {
@@ -1711,6 +1888,42 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
     ///////////////////////////////////////////////////////////////////////////////////////////
     // Arbitrator Signs Offer
     ///////////////////////////////////////////////////////////////////////////////////////////
+
+    private void enqueueSignOfferRequest(DecryptedMessageWithPubKey message, SignOfferRequest request, NodeAddress peer) {
+        if (signOfferRequestExecutor.isShutdown()) return;
+        Arbitrator arbitrator = user.getRegisteredArbitrator();
+        NodeAddress thisAddress = p2PService.getNetworkNode().getNodeAddress();
+        if (arbitrator == null || !arbitrator.getNodeAddress().equals(thisAddress)
+                || !arbitrator.getNodeAddress().equals(request.getOfferPayload().getArbitratorSigner())) return;
+
+        // bind admission to the authenticated maker, not a claimed address or replaceable encryption key
+        PublicKey signatureKey = message.getSignaturePubKey();
+        if (!signatureKey.equals(request.getPubKeyRing().getSignaturePubKey()) || peer == null) return;
+        if (!request.getPubKeyRing().equals(request.getOfferPayload().getPubKeyRing())
+                || !peer.equals(request.getSenderNodeAddress())
+                || !peer.equals(request.getOfferPayload().getOwnerNodeAddress())
+                || request.getOfferId().isEmpty() || !request.getOfferId().equals(request.getOfferPayload().getId())) {
+            sendAckMessage(request.getClass(), peer, request.getPubKeyRing(), request.getOfferId(), request.getUid(), false, "SignOfferRequest does not match the maker or offer");
+            return;
+        }
+
+        // overload must time out: older makers treat every nack as a permanently invalid offer
+        // coalesce redelivered requests only, since one maker may sign several offers concurrently
+        Tuple2<PublicKey, String> pendingRequest = new Tuple2<>(signatureKey, request.getUid());
+        if (!pendingSignOfferRequests.add(pendingRequest)) return;
+        try {
+            signOfferRequestExecutor.execute(() -> {
+                try {
+                    if (!signOfferRequestExecutor.isShutdown()) handleSignOfferRequest(request, peer);
+                } finally {
+                    pendingSignOfferRequests.remove(pendingRequest);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            pendingSignOfferRequests.remove(pendingRequest);
+            log.debug("Ignoring SignOfferRequest because signing is busy or shutting down");
+        }
+    }
 
     private void handleSignOfferRequest(SignOfferRequest request, NodeAddress peer) {
         log.info("Received SignOfferRequest from {} with offerId {} and uid {}",
@@ -1783,8 +1996,8 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
 
             // verify market price margin
             double marketPriceMarginPct = request.getOfferPayload().getMarketPriceMarginPct();
-            if (marketPriceMarginPct <= -1 || marketPriceMarginPct >= 1) {
-                errorMessage = "Market price margin must be greater than -100% and less than 100% but was " + (marketPriceMarginPct * 100) + "%";
+            if (!OfferRestrictions.isValidMarketPriceMargin(offer.getDirection(), marketPriceMarginPct)) {
+                errorMessage = "Market price margin must be within 100% and keep the price positive but was " + (marketPriceMarginPct * 100) + "%";
                 log.warn(errorMessage);
                 sendAckMessage(request.getClass(), peer, request.getPubKeyRing(), request.getOfferId(), request.getUid(), false, errorMessage);
                 return;
@@ -1915,6 +2128,22 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
                 return;
             }
 
+            // bind the key images in the signed payload to the reserve transaction claim
+            if (request.getOfferPayload().getReserveTxKeyImages() == null || request.getReserveTxKeyImages() == null
+                    || !new HashSet<>(request.getOfferPayload().getReserveTxKeyImages()).equals(new HashSet<>(request.getReserveTxKeyImages()))) {
+                errorMessage = "Offer key images do not match the reserve transaction claim for offer " + request.offerId;
+                log.warn(errorMessage);
+                return;
+            }
+
+            // do not sign a claim to another maker's published offer id
+            if (offerBookService.getOffers().stream().anyMatch(existing -> existing.getId().equals(offer.getId())
+                    && !existing.getPubKeyRing().equals(offer.getPubKeyRing()))) {
+                errorMessage = "Offer id is already owned by another maker: " + request.offerId;
+                log.warn(errorMessage);
+                return;
+            }
+
             // verify maker's reserve tx (double spend, trade fee, trade amount, mining fee)
             double makerFeePct = HavenoUtils.getMakerFeePct(request.getOfferPayload().getCounterCurrencyCode(), hasBuyerAsTakerWithoutDeposit);
             BigInteger maxTradeFee = HavenoUtils.multiply(offer.getAmount(), makerFeePct);
@@ -1932,6 +2161,7 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
                     request.getReserveTxHex(),
                     request.getReserveTxKey(),
                     request.getReserveTxKeyImages());
+            if (signOfferRequestExecutor.isShutdown()) return;
 
             // arbitrator signs offer to certify they have valid reserve tx
             byte[] signature = HavenoUtils.signOffer(request.getOfferPayload(), keyRing);
@@ -1984,12 +2214,12 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
             errorMessage = "Exception at handleSignOfferRequest " + t.getMessage();
             log.error(errorMessage + "\n", t);
         } finally {
-            if (result == false && errorMessage == null) {
+            if (!signOfferRequestExecutor.isShutdown() && result == false && errorMessage == null) {
                 log.warn("Arbitrator is NACKing SignOfferRequest for unknown reason with offerId={}. That should never happen", request.getOfferId());
                 log.warn("Printing stacktrace:");
                 Thread.dumpStack();
             }
-            sendAckMessage(request.getClass(), peer, request.getPubKeyRing(), request.getOfferId(), request.getUid(), result, errorMessage);
+            if (!signOfferRequestExecutor.isShutdown()) sendAckMessage(request.getClass(), peer, request.getPubKeyRing(), request.getOfferId(), request.getUid(), result, errorMessage);
         }
     }
 
@@ -2015,7 +2245,7 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
     // OfferPayload Availability
     ///////////////////////////////////////////////////////////////////////////////////////////
 
-    private void handleOfferAvailabilityRequest(OfferAvailabilityRequest request, NodeAddress peer) {
+    private void handleOfferAvailabilityRequest(OfferAvailabilityRequest request, NodeAddress peer, PublicKey takerSignaturePubKey) {
         log.info("Received OfferAvailabilityRequest from {} with offerId {} and uid {}",
                 peer, request.getOfferId(), request.getUid());
 
@@ -2068,8 +2298,9 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
             byte[] makerSignature = null;
             if (openOfferOptional.isPresent()) {
                 OpenOffer openOffer = openOfferOptional.get();
+                AvailabilityResult takerDenial = getTakerDenial(request, openOffer.getOffer(), takerSignaturePubKey);
                 if (!apiUserDeniedByOffer(request)) {
-                    if (!takerDeniedByMaker(request)) {
+                    if (takerDenial == null) {
                         if (openOffer.getState() == OpenOffer.State.AVAILABLE) {
                             Offer offer = openOffer.getOffer();
                             if (preferences.getIgnoreTradersList().stream().noneMatch(fullAddress -> fullAddress.equals(peer.getFullAddress()))) {
@@ -2105,7 +2336,7 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
                             availabilityResult = AvailabilityResult.OFFER_TAKEN;
                         }
                     } else {
-                        availabilityResult = AvailabilityResult.MAKER_DENIED_TAKER;
+                        availabilityResult = takerDenial;
                     }
                 } else {
                     availabilityResult = AvailabilityResult.MAKER_DENIED_API_USER;
@@ -2157,9 +2388,15 @@ public class OpenOfferManager implements PeerManager.Listener, DecryptedDirectMe
         return preferences.isDenyApiTaker() && request.isTakerApiUser();
     }
 
-    private boolean takerDeniedByMaker(OfferAvailabilityRequest request) {
-        if (request.getTradeRequest() == null) return true;
-        return false; // TODO (woodser): implement taker verification here, doing work of ApplyFilter and VerifyPeersAccountAgeWitness
+    // returns the result to deny the taker with, or null if the taker is accepted
+    private AvailabilityResult getTakerDenial(OfferAvailabilityRequest request, Offer offer, PublicKey takerSignaturePubKey) {
+        InitTradeRequest tradeRequest = request.getTradeRequest();
+        if (tradeRequest == null) return AvailabilityResult.MAKER_DENIED_TAKER;
+        if (offer.requiresSignedTaker() && (tradeRequest.getAccountAgeWitnessHash() == null ||
+                !accountAgeWitnessService.isPeersSignedWitness(tradeRequest.getAccountAgeWitnessHash(), takerSignaturePubKey))) {
+            return AvailabilityResult.UNSIGNED_TAKER_ACCOUNT;
+        }
+        return null; // TODO (woodser): verify taker like ApplyFilter and VerifyPeersAccountAgeWitness
     }
 
     private void sendAckMessage(Class<?> reqClass,

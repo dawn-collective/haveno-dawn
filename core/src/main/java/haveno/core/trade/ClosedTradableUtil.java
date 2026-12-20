@@ -27,6 +27,7 @@ import java.util.Map;
 public class ClosedTradableUtil {
     public static BigInteger getTotalAmount(List<Tradable> tradableList) {
         return BigInteger.valueOf(tradableList.stream()
+                .filter(tradable -> !isCanceled(tradable))
                 .flatMap(tradable -> tradable.getOptionalAmount().stream())
                 .mapToLong(value -> value.longValueExact())
                 .sum());
@@ -44,7 +45,7 @@ public class ClosedTradableUtil {
                 .filter(tradable -> {
                     if (tradable instanceof Trade) {
                         Trade trade = castToTrade(tradable);
-                        return trade.isCompleted(); // TODO: does not consider if trade was reverted by arbitrator
+                        return trade.isCompleted() && !isCanceled(trade);
                     } else {
                         return false;
                     }
@@ -60,6 +61,14 @@ public class ClosedTradableUtil {
 
     public static BigInteger getTotalTxFee(Tradable tradable) {
         return tradable.getTotalTxFee();
+    }
+
+    // the trade amount returns to the seller when the traders cancel or by an arbitrator's ruling
+    private static boolean isCanceled(Tradable tradable) {
+        if (!(tradable instanceof Trade)) return false;
+        Trade trade = castToTrade(tradable);
+        BigInteger arbitratedBuyerGain = trade.getArbitratedBuyerGain();
+        return trade.isCanceled() || arbitratedBuyerGain != null && arbitratedBuyerGain.signum() <= 0;
     }
 
     public static boolean isOpenOffer(Tradable tradable) {

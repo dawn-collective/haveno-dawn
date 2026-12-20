@@ -39,6 +39,7 @@ import haveno.common.setup.UncaughtExceptionHandler;
 import haveno.common.util.Utilities;
 import haveno.core.locale.Res;
 import haveno.core.offer.OpenOfferManager;
+import haveno.core.offer.OpenOffer;
 import haveno.core.support.dispute.arbitration.ArbitrationManager;
 import haveno.core.support.dispute.mediation.MediationManager;
 import haveno.core.support.dispute.refund.RefundManager;
@@ -51,12 +52,12 @@ import haveno.core.user.StartupSettings;
 import haveno.core.user.User;
 import haveno.core.xmr.wallet.WalletsManager;
 import haveno.core.xmr.wallet.XmrWalletService;
+import haveno.desktop.main.overlays.windows.ShutdownConfirmationWindow;
 import haveno.desktop.common.view.CachingViewLoader;
 import haveno.desktop.common.view.View;
 import haveno.desktop.common.view.ViewLoader;
 import haveno.desktop.components.AutoTooltipButton;
 import haveno.desktop.components.AutoTooltipLabel;
-import haveno.desktop.components.BusyAnimation;
 import haveno.desktop.main.MainView;
 import haveno.desktop.main.debug.DebugView;
 import haveno.desktop.main.overlays.popups.Popup;
@@ -64,12 +65,14 @@ import haveno.desktop.main.overlays.windows.FilterWindow;
 import haveno.desktop.main.overlays.windows.SendAlertMessageWindow;
 import haveno.desktop.main.overlays.windows.ShowWalletDataWindow;
 import haveno.desktop.main.overlays.windows.TacContent;
+import haveno.desktop.main.overlays.windows.WalletPasswordWindow;
 import haveno.desktop.util.CssTheme;
 import haveno.desktop.util.DisplayUtils;
 import haveno.desktop.util.GUIUtil;
 import haveno.desktop.util.ImageUtil;
 import haveno.desktop.util.Transitions;
 import java.io.File;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -89,8 +92,10 @@ import javafx.geometry.Rectangle2D;
 import javafx.scene.Parent;
 import javafx.scene.Scene;
 import javafx.scene.control.Button;
+import javafx.scene.control.Hyperlink;
 import javafx.scene.control.Label;
 import javafx.scene.control.PasswordField;
+import javafx.scene.control.Separator;
 import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyEvent;
 import javafx.scene.layout.HBox;
@@ -113,6 +118,8 @@ public class HavenoApp extends Application implements UncaughtExceptionHandler {
     private static Consumer<Application> appLaunchedHandler;
     @Getter
     private static Runnable shutDownHandler;
+    @Getter
+    private static Runnable passwordRecoveryHandler;
     @Setter
     private static Runnable onGracefulShutDownHandler;
 
@@ -132,9 +139,11 @@ public class HavenoApp extends Application implements UncaughtExceptionHandler {
     private Timer stageBoundsPersistenceTimer;
     // true if the window position was restored from saved bounds at startup (else we migrate the legacy cookie)
     private boolean restoredWindowBounds;
+    private boolean openingPasswordRecovery;
 
     public HavenoApp() {
         shutDownHandler = this::stop;
+        passwordRecoveryHandler = this::openPasswordRecovery;
     }
 
 
@@ -153,6 +162,10 @@ public class HavenoApp extends Application implements UncaughtExceptionHandler {
 
         GUIUtil.warmCurrencyIconCache(); // decode currency logos in the background before any pulldown needs them
         GUIUtil.syncCursorAcrossWindows(); // keep the pointer cursor correct when it crosses windows and popups
+        GUIUtil.dismissContextMenusOnShadowPress();
+        GUIUtil.keepScrollGesturesAttached(); // keep trackpad scrolling and inertia going when list cells rebuild
+        GUIUtil.repaintOnRestore(stage);
+        GUIUtil.recoverLostRenderDevice();
 
         appLaunchedHandler.accept(this);
     }
@@ -163,16 +176,12 @@ public class HavenoApp extends Application implements UncaughtExceptionHandler {
             mainView = loadMainView(injector);
             mainView.setOnApplicationStartedHandler(onApplicationStartedHandler);
 
-            // build and show the window if no password screen
-            if (scene == null) {
-                startupShell = getOrCreateShell();
-                showStartupWindow();
-            }
-
+            startupShell = getOrCreateShell();
             startupShell.setAppContent(mainView.getRoot());
             startupShell.setContent(mainView.getStartupStatusContent());
             startupShell.setCompactBranding(false); // restore the full splash logo if the startup wizard was shown
             mainView.setStartupOverlayFader(startupShell::fadeOutOverlay);
+            showStartupWindow(); // show the full startup status on the first frame when there was no password screen
 
             // now unlocked: capture the current position (or migrate legacy bounds) and track future moves
             finalizeWindowBounds(injector.getInstance(User.class));
@@ -193,33 +202,35 @@ public class HavenoApp extends Application implements UncaughtExceptionHandler {
     public void showPasswordScreen(PasswordHandler passwordHandler, Runnable onQuit) {
         // preferences applies the persisted theme before login, so this screen uses the user's chosen theme
         startupShell = getOrCreateShell();
-        startupShell.setContent(createLoginContent(passwordHandler, onQuit));
-        showStartupWindow();
-    }
-
-    public void showLoginProgress() {
-        BusyAnimation busy = new BusyAnimation();
-        busy.setPrefSize(24, 24);
-        busy.setMaxSize(24, 24);
-        VBox content = new VBox(15, busy, new AutoTooltipLabel(Res.get("password.startup.opening")));
-        content.setAlignment(Pos.TOP_CENTER);
-        startupShell = getOrCreateShell();
-        startupShell.setContent(content);
+        showLoginContent(passwordHandler, onQuit);
         showStartupWindow();
     }
 
     public void showLoginFailure(Throwable failure, Runnable onShutdown) {
-        showStartupFailure(Res.get("password.startup.failed",
-                Objects.requireNonNullElse(failure.getMessage(), failure.toString())), onShutdown);
+        showStartupFailure(Res.get("password.startup.failed", getMessage(failure)), onShutdown, true);
     }
 
-    private void showStartupFailure(String text, Runnable onShutdown) {
+    public void showStartupFailure(Throwable failure, Runnable onShutdown) {
+        showStartupFailure(Res.get("startup.failed", getMessage(failure)), onShutdown, false);
+    }
+
+    private static String getMessage(Throwable failure) {
+        return Objects.requireNonNullElse(failure.getMessage(), failure.toString());
+    }
+
+    private void showStartupFailure(String text, Runnable onShutdown, boolean offerPasswordRecovery) {
         Label message = new AutoTooltipLabel(text);
         message.setWrapText(true);
         message.setMaxWidth(StartupWizard.PAGE_WIDTH);
         Button quitButton = new AutoTooltipButton(Res.get("shared.shutDown"));
         quitButton.setOnAction(event -> onShutdown.run());
         VBox content = new VBox(20, message, quitButton);
+        if (offerPasswordRecovery) {
+            Hyperlink recovery = new Hyperlink(Res.get("password.recovery.link"));
+            recovery.setWrapText(true);
+            recovery.setOnAction(event -> openPasswordRecovery(error -> message.setText(text + "\n\n" + error)));
+            content.getChildren().add(recovery);
+        }
         content.setMaxWidth(StartupWizard.PAGE_WIDTH);
         startupShell = getOrCreateShell();
         startupShell.setContent(content);
@@ -419,7 +430,7 @@ public class HavenoApp extends Application implements UncaughtExceptionHandler {
     }
 
     // the password prompt shown in the startup shell's content slot
-    private Region createLoginContent(PasswordHandler passwordHandler, Runnable onQuit) {
+    private void showLoginContent(PasswordHandler passwordHandler, Runnable onQuit) {
 
         PasswordField passwordField = new PasswordField();
         passwordField.setPromptText(Res.get("password.enterPassword"));
@@ -437,6 +448,8 @@ public class HavenoApp extends Application implements UncaughtExceptionHandler {
 
         Label statusLabel = new AutoTooltipLabel();
         statusLabel.setMinHeight(24);
+        statusLabel.setWrapText(true);
+        statusLabel.setMaxWidth(StartupWizard.PAGE_WIDTH);
         statusLabel.setAlignment(Pos.CENTER);
 
         Consumer<String> showWorking = message -> {
@@ -464,6 +477,7 @@ public class HavenoApp extends Application implements UncaughtExceptionHandler {
             passwordField.setDisable(disabled);
             unlockButton.setDisable(disabled);
             quitButton.setDisable(disabled);
+            startupShell.setHelpDisabled(disabled);
         };
 
         boolean[] submitting = {false};
@@ -508,11 +522,70 @@ public class HavenoApp extends Application implements UncaughtExceptionHandler {
         VBox contentBox = new VBox(15, passwordField, buttonBox, statusLabel);
         contentBox.setAlignment(Pos.TOP_CENTER);
         VBox.setMargin(buttonBox, new Insets(15, 0, 0, 0));
+        startupShell.setContent(contentBox);
+
+        Label helpTitle = new AutoTooltipLabel(Res.get("password.startup.help.title"));
+        helpTitle.getStyleClass().add("default-text");
+        Label helpAdvice = new AutoTooltipLabel(Res.get("password.startup.help.advice"));
+        helpAdvice.setWrapText(true);
+        Label recoveryAdvice = new AutoTooltipLabel(Res.get("password.startup.help.recovery"));
+        recoveryAdvice.setWrapText(true);
+        Button recovery = new AutoTooltipButton(Res.get("password.recovery.open"));
+        recovery.setOnAction(event -> {
+            startupShell.hideHelp();
+            openPasswordRecovery(showError);
+        });
+        // consume enter so opening repair does not also reach the login controls
+        recovery.addEventFilter(KeyEvent.KEY_PRESSED, event -> {
+            if (event.getCode() == KeyCode.ENTER) {
+                recovery.fire();
+                event.consume();
+            }
+        });
+        VBox helpContent = new VBox(10, helpTitle, helpAdvice, new Separator(), recoveryAdvice, recovery);
+        helpContent.getStyleClass().add("startup-help");
+        helpContent.setPadding(new Insets(15));
+        helpContent.setPrefWidth(320);
+        startupShell.setHelpContent(helpContent, passwordField::requestFocus);
 
         // focus the password field once the screen is rendered
         UserThread.execute(passwordField::requestFocus);
 
-        return contentBox;
+        // refocus when returning to the login window, until the login content is removed
+        ChangeListener<Boolean> windowFocusListener = (observable, oldValue, focused) -> {
+            if (focused) UserThread.execute(passwordField::requestFocus);
+        };
+        stage.focusedProperty().addListener(windowFocusListener);
+        contentBox.sceneProperty().addListener((observable, oldScene, newScene) -> {
+            if (newScene == null) stage.focusedProperty().removeListener(windowFocusListener);
+        });
+    }
+
+    private void openPasswordRecovery() {
+        openPasswordRecovery(error -> new Popup().warning(error).show());
+    }
+
+    private void openPasswordRecovery(Consumer<String> showError) {
+        if (openingPasswordRecovery || shutDownRequested) return;
+        CompletableFuture<Boolean> confirmation = mainView == null
+                ? CompletableFuture.completedFuture(true) : promptUserAtShutdown();
+        confirmation.thenAccept(confirmed -> {
+            if (!confirmed || openingPasswordRecovery || shutDownRequested) return;
+            openingPasswordRecovery = true;
+            scene.getRoot().setDisable(true);
+            Path networkDir = injector.getInstance(Config.class).walletDir.toPath().getParent();
+            PasswordRecoveryLauncher.start(networkDir)
+                    .whenComplete((result, error) -> UserThread.execute(() -> {
+                        if (error == null) {
+                            stop();
+                        } else {
+                            openingPasswordRecovery = false;
+                            scene.getRoot().setDisable(false);
+                            showError.accept(Res.get("password.recovery.launchFailed") + "\n\n"
+                                    + Res.get("password.recovery.launchFailed.manual", getMessage(error), PasswordRecoveryLauncher.manualCommand(networkDir)));
+                        }
+                    }));
+        });
     }
 
     private void configureStage(Scene scene) {
@@ -657,7 +730,7 @@ public class HavenoApp extends Application implements UncaughtExceptionHandler {
                 } else if (Utilities.isAltOrCtrlPressed(KeyCode.J, keyEvent)) {
                     WalletsManager walletsManager = injector.getInstance(WalletsManager.class);
                     if (walletsManager.areWalletsAvailable())
-                        new ShowWalletDataWindow(walletsManager).show();
+                        new ShowWalletDataWindow(walletsManager, injector.getInstance(WalletPasswordWindow.class)).show();
                     else
                         new Popup().warning(Res.get("popup.warning.walletNotInitialized")).show();
                 } else if (DevEnv.isDevMode()) {
@@ -704,13 +777,13 @@ public class HavenoApp extends Application implements UncaughtExceptionHandler {
         }
 
         // check for open offers
-        if (injector.getInstance(OpenOfferManager.class).hasAvailableOpenOffers()) {
+        long availableOfferCount = injector.getInstance(OpenOfferManager.class).getOpenOffers().stream()
+                .filter(OpenOffer::isAvailable).count();
+        if (availableOfferCount > 0) {
             String key = "showOpenOfferWarnPopupAtShutDown";
             if (injector.getInstance(Preferences.class).showAgain(key) && !DevEnv.isDevMode()) {
-                new Popup().warning(Res.get("popup.info.shutDownWithOpenOffers"))
-                        .actionButtonText(Res.get("shared.shutDown"))
+                new ShutdownConfirmationWindow(availableOfferCount)
                         .onAction(() -> resp.complete(true))
-                        .closeButtonText(Res.get("shared.cancel"))
                         .onClose(() -> resp.complete(false))
                         .dontShowAgainId(key)
                         .show();

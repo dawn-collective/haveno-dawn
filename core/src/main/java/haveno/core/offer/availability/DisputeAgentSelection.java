@@ -21,18 +21,20 @@ import com.google.common.annotations.VisibleForTesting;
 import haveno.common.util.Tuple2;
 import haveno.core.support.dispute.agent.DisputeAgent;
 import haveno.core.support.dispute.agent.DisputeAgentManager;
+import haveno.core.trade.HavenoUtils;
+import haveno.core.trade.protocol.TradeProtocol;
 import haveno.core.trade.statistics.TradeStatistics3;
 import haveno.core.trade.statistics.TradeStatisticsManager;
 import haveno.network.p2p.NodeAddress;
 import lombok.extern.slf4j.Slf4j;
 
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
@@ -41,6 +43,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 
 @Slf4j
 public class DisputeAgentSelection {
+    private static final SecureRandom RANDOM = new SecureRandom();
     public static final int LOOK_BACK_RANGE = 100;
 
     public static <T extends DisputeAgent> T getLeastUsedArbitrator(TradeStatisticsManager tradeStatisticsManager,
@@ -141,8 +144,16 @@ public class DisputeAgentSelection {
         return optionalDisputeAgent.get();
     }
 
+    // Seconds an arbitrator has to receive a request before failing over to another one. A sole arbitrator
+    // gets the protocol step less one such timeout, so a slow tor connection attempt can run its course.
+    public static <T extends DisputeAgent> int getAckTimeoutSeconds(DisputeAgentManager<T> disputeAgentManager) {
+        int ackTimeout = HavenoUtils.ARBITRATOR_ACK_TIMEOUT_SECONDS;
+        boolean isSoleArbitrator = disputeAgentManager.getVerifiedDisputeAgents().size() == 1;
+        return isSoleArbitrator ? Math.max(ackTimeout, TradeProtocol.TRADE_STEP_TIMEOUT_SECONDS - ackTimeout) : ackTimeout;
+    }
+
     private static String getRandomDisputeAgent(Set<String> disputeAgents) {
-        int randomIndex = new Random().nextInt(disputeAgents.size());
+        int randomIndex = RANDOM.nextInt(disputeAgents.size());
         List<String> elements = new ArrayList<String>(disputeAgents);
         return elements.get(randomIndex);
     }

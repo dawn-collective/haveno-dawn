@@ -41,6 +41,7 @@ import haveno.core.support.dispute.messages.DisputeClosedMessage;
 import haveno.core.support.dispute.messages.DisputeOpenedMessage;
 import haveno.core.support.dispute.refund.refundagent.RefundAgent;
 import haveno.core.support.messages.ChatMessage;
+import haveno.core.trade.messages.CancelTradeMessage;
 import haveno.core.trade.messages.DepositRequest;
 import haveno.core.trade.messages.DepositResponse;
 import haveno.core.trade.messages.DepositsConfirmedMessage;
@@ -147,6 +148,8 @@ public class CoreNetworkProtoResolver extends CoreProtoResolver implements Netwo
                     return PaymentSentMessage.fromProto(proto.getPaymentSentMessage(), messageVersion);
                 case PAYMENT_RECEIVED_MESSAGE:
                     return PaymentReceivedMessage.fromProto(proto.getPaymentReceivedMessage(), messageVersion);
+                case CANCEL_TRADE_MESSAGE:
+                    return CancelTradeMessage.fromProto(proto.getCancelTradeMessage());
 
                 case MEDIATED_PAYOUT_TX_SIGNATURE_MESSAGE:
                     return MediatedPayoutTxSignatureMessage.fromProto(proto.getMediatedPayoutTxSignatureMessage(), messageVersion);
@@ -180,7 +183,7 @@ public class CoreNetworkProtoResolver extends CoreProtoResolver implements Netwo
 
                 default:
                     throw new ProtobufferException("Unknown proto message case (PB.NetworkEnvelope). messageCase=" +
-                            proto.getMessageCase() + "; proto raw data=" + proto.toString());
+                            proto.getMessageCase() + "; size=" + proto.getSerializedSize());
             }
         } else {
             log.error("PersistableEnvelope.fromProto: PB.NetworkEnvelope is null");
@@ -198,7 +201,7 @@ public class CoreNetworkProtoResolver extends CoreProtoResolver implements Netwo
                     return ProtectedStorageEntry.fromProto(proto.getProtectedStorageEntry(), this);
                 default:
                     throw new ProtobufferRuntimeException("Unknown proto message case(PB.StorageEntryWrapper). " +
-                            "messageCase=" + proto.getMessageCase() + "; proto raw data=" + proto.toString());
+                            "messageCase=" + proto.getMessageCase() + "; size=" + proto.getSerializedSize());
             }
         } else {
             log.error("PersistableEnvelope.fromProto: PB.StorageEntryWrapper is null");
@@ -226,7 +229,7 @@ public class CoreNetworkProtoResolver extends CoreProtoResolver implements Netwo
                     return OfferPayload.fromProto(proto.getOfferPayload());
                 default:
                     throw new ProtobufferRuntimeException("Unknown proto message case (PB.StoragePayload). messageCase="
-                            + proto.getMessageCase() + "; proto raw data=" + proto.toString());
+                            + proto.getMessageCase() + "; size=" + proto.getSerializedSize());
             }
         } else {
             log.error("PersistableEnvelope.fromProto: PB.StoragePayload is null");

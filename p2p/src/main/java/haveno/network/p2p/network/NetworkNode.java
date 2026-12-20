@@ -22,6 +22,7 @@ import haveno.network.p2p.NodeAddress;
 import haveno.common.Timer;
 import haveno.common.UserThread;
 import haveno.common.app.Capabilities;
+import haveno.common.handlers.ErrorMessageHandler;
 import haveno.common.proto.network.NetworkEnvelope;
 import haveno.common.proto.network.NetworkProtoResolver;
 import haveno.common.util.Utilities;
@@ -55,6 +56,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
@@ -134,9 +136,7 @@ public abstract class NetworkNode implements MessageListener {
 
     public SettableFuture<Connection> sendMessage(@NotNull NodeAddress peersNodeAddress,
             NetworkEnvelope networkEnvelope, Integer timeoutSeconds) {
-        log.debug("Send {} to {}. Message details: {}",
-                networkEnvelope.getClass().getSimpleName(), peersNodeAddress,
-                Utilities.toTruncatedString(networkEnvelope));
+        log.debug("Send {} to {}", networkEnvelope.getClass().getSimpleName(), peersNodeAddress);
 
         checkNotNull(peersNodeAddress, "peerAddress must not be null");
 
@@ -246,7 +246,7 @@ public abstract class NetworkNode implements MessageListener {
                 });
                 return null;
             });
-            future.thenAccept(resultFuture::set);
+            future.thenAccept(newConnection -> UserThread.execute(() -> resultFuture.set(newConnection)));
 
             return resultFuture;
         }
@@ -262,7 +262,7 @@ public abstract class NetworkNode implements MessageListener {
                     outBoundConnections.remove(connection);
                     return false;
                 })
-                .max(Comparator.comparingLong(connection -> connection.getStatistic().getLastActivityTimestamp())) // prefer the most recently active connection
+                .max(Comparator.comparingLong(connection -> connection.getStatistic().getLastReceivedMessageTimestamp())) // local writes do not prove the peer is responsive
                 .orElse(null);
     }
 
@@ -368,23 +368,35 @@ public abstract class NetworkNode implements MessageListener {
         });
     }
 
+    // Callers which require resources to be released can handle an incomplete shutdown separately.
+    public void shutDown(Runnable shutDownCompleteHandler, ErrorMessageHandler errorMessageHandler) {
+        shutDown(shutDownCompleteHandler);
+    }
+
     public void shutDown(Runnable shutDownCompleteHandler) {
         log.info("NetworkNode shutdown started");
         if (!isShutDownStarted) {
             isShutDownStarted = true;
             if (server != null) {
-                server.shutDown();
+                shutDownServer(server);
                 server = null;
             }
 
             Set<Connection> allConnections = getAllConnections();
             int numConnections = allConnections.size();
 
+            // The timeout and the final connection close can both report completion.
+            AtomicBoolean completed = new AtomicBoolean();
+            Runnable completeOnce = () -> {
+                if (!completed.compareAndSet(false, true)) return;
+                connectionExecutor.shutdownNow();
+                sendMessageExecutor.shutdownNow();
+                if (shutDownCompleteHandler != null) shutDownCompleteHandler.run();
+            };
+
             if (numConnections == 0) {
                 log.info("Shutdown immediately because no connections are open.");
-                if (shutDownCompleteHandler != null) {
-                    shutDownCompleteHandler.run();
-                }
+                completeOnce.run();
                 return;
             }
 
@@ -392,10 +404,8 @@ public abstract class NetworkNode implements MessageListener {
 
             AtomicInteger shutdownCompleted = new AtomicInteger();
             Timer timeoutHandler = UserThread.runAfter(() -> {
-                if (shutDownCompleteHandler != null) {
-                    log.info("Shutdown completed due timeout");
-                    shutDownCompleteHandler.run();
-                }
+                log.info("Shutdown completed due timeout");
+                completeOnce.run();
             }, 1500, TimeUnit.MILLISECONDS);
 
             allConnections.forEach(c -> c.shutDown(CloseConnectionReason.APP_SHUT_DOWN,
@@ -405,11 +415,7 @@ public abstract class NetworkNode implements MessageListener {
                         if (shutdownCompleted.get() == numConnections) {
                             log.info("Shutdown completed with all connections closed");
                             timeoutHandler.stop();
-                            connectionExecutor.shutdownNow();
-                            sendMessageExecutor.shutdownNow();
-                            if (shutDownCompleteHandler != null) {
-                                shutDownCompleteHandler.run();
-                            }
+                            completeOnce.run();
                         }
                     }));
         }
@@ -468,6 +474,10 @@ public abstract class NetworkNode implements MessageListener {
     ///////////////////////////////////////////////////////////////////////////////////////////
     // Protected
     ///////////////////////////////////////////////////////////////////////////////////////////
+
+    void shutDownServer(Server server) {
+        server.shutDown();
+    }
 
     void startServer(ServerSocket serverSocket) {
         ConnectionListener connectionListener = new ConnectionListener() {

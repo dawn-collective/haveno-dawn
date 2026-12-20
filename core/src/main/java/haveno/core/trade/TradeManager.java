@@ -49,6 +49,7 @@ import haveno.common.handlers.ResultHandler;
 import haveno.common.persistence.PersistenceManager;
 import haveno.common.proto.network.NetworkEnvelope;
 import haveno.common.proto.persistable.PersistedDataHost;
+import haveno.common.util.Utilities;
 import haveno.core.api.AccountServiceListener;
 import haveno.core.api.CoreAccountService;
 import haveno.core.api.CoreNotificationService;
@@ -72,6 +73,7 @@ import haveno.core.support.messages.ChatMessage;
 import haveno.core.trade.Trade.DisputeState;
 import haveno.core.trade.failed.FailedTradesManager;
 import haveno.core.trade.handlers.TradeResultHandler;
+import haveno.core.trade.messages.CancelTradeMessage;
 import haveno.core.trade.messages.DepositsConfirmedMessage;
 import haveno.core.trade.messages.InitTradeRequest;
 import haveno.core.trade.messages.PaymentReceivedMessage;
@@ -113,6 +115,10 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -138,8 +144,14 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
 
     private static final Logger log = LoggerFactory.getLogger(TradeManager.class);
 
-    private boolean isShutDownStarted;
-    private boolean isShutDown;
+    private static class AmbiguousPaymentException extends IllegalArgumentException {
+        private AmbiguousPaymentException(String message) {
+            super(message);
+        }
+    }
+
+    private volatile boolean isShutDownStarted;
+    private volatile boolean isShutDown;
     private final User user;
     @Getter
     private final KeyRing keyRing;
@@ -164,10 +176,14 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
     private final ClockWatcher clockWatcher;
 
     private final Map<String, TradeProtocol> tradeProtocolByUid = new HashMap<>();
+    private final ExecutorService initTradeRequestExecutor = Utilities.getThreadPoolExecutor("InitTradeRequests", 1, 1, 64, 60);
+    private final List<Consumer<String>> ambiguousPaymentRejectedListeners = new CopyOnWriteArrayList<>();
     private final PersistenceManager<TradableList<Trade>> persistenceManager;
     private final TradableList<Trade> tradableList = new TradableList<>();
     @Getter
     private final BooleanProperty tradesInitialized = new SimpleBooleanProperty();
+    @Getter
+    private final CompletableFuture<Void> tradeInitializationFuture = new CompletableFuture<>();
     @Getter
     private final LongProperty numPendingTrades = new SimpleLongProperty();
     private final ReferralIdService referralIdService;
@@ -188,6 +204,7 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
         private static List<Class<? extends MailboxMessage>> messageOrder = Arrays.asList(
             AckMessage.class,
             DepositsConfirmedMessage.class,
+            CancelTradeMessage.class,
             PaymentSentMessage.class,
             PaymentReceivedMessage.class,
             DisputeOpenedMessage.class,
@@ -286,20 +303,82 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
     @Override
     public void onDirectMessage(DecryptedMessageWithPubKey decryptedMessageWithPubKey, NodeAddress sender) {
         NetworkEnvelope networkEnvelope = decryptedMessageWithPubKey.getNetworkEnvelope();
-        if (!(networkEnvelope instanceof InitTradeRequest)) return;
+        if (!(networkEnvelope instanceof InitTradeRequest) || isShutDownStarted) return;
         InitTradeRequest initTradeRequest = (InitTradeRequest) networkEnvelope;
-        String tradeId = initTradeRequest.getOfferId();
-        log.info("TradeManager received {} for tradeId={}, sender={}, uid={}", networkEnvelope.getClass().getSimpleName(), tradeId, sender, initTradeRequest.getUid());
         try {
-            ThreadUtils.execute(() -> {
-                handleInitTradeRequest(decryptedMessageWithPubKey, initTradeRequest, sender);
-            }, tradeId);
-        } catch (Throwable t) {
-            log.warn("Error handling direct message on trade thread. That should never happen. tradeId=" + tradeId + ", error: " + t.getMessage(), t);
-            return;
+            initTradeRequestExecutor.execute(() -> dispatchInitTradeRequest(decryptedMessageWithPubKey, initTradeRequest, sender));
+        } catch (RejectedExecutionException e) {
+            log.debug("Ignoring InitTradeRequest because admission is busy or shutting down");
         }
     }
 
+    private void dispatchInitTradeRequest(DecryptedMessageWithPubKey message, InitTradeRequest request, NodeAddress sender) {
+        String tradeId = request.getOfferId();
+        try {
+            // reject untrusted ids before allocating a trade thread
+            if (isShutDownStarted || !isInitTradeRequestExpected(message, request, sender)) return;
+            ThreadUtils.execute(() -> {
+                if (!isShutDownStarted) handleInitTradeRequest(message, request, sender);
+            }, tradeId);
+        } catch (Throwable t) {
+            log.warn("Error dispatching InitTradeRequest for tradeId={}: {}", tradeId, t.getMessage());
+        }
+    }
+
+    private boolean isInitTradeRequestExpected(DecryptedMessageWithPubKey message, InitTradeRequest request, NodeAddress sender) {
+        String tradeId = request.getOfferId();
+        if (tradeId == null || tradeId.isEmpty() || sender == null || request.getMakerNodeAddress() == null
+                || request.getTakerNodeAddress() == null || request.getTakerPubKeyRing() == null) return false;
+        NodeAddress thisAddress = p2PService.getNetworkNode().getNodeAddress();
+        if (thisAddress == null || request.getMakerNodeAddress().equals(request.getTakerNodeAddress())
+                || request.getMakerNodeAddress().equals(request.getArbitratorNodeAddress())
+                || request.getTakerNodeAddress().equals(request.getArbitratorNodeAddress())) return false;
+
+        if (thisAddress.equals(request.getMakerNodeAddress())) {
+            if (!sender.equals(request.getTakerNodeAddress())
+                    || !message.getSignaturePubKey().equals(request.getTakerPubKeyRing().getSignaturePubKey())) return false;
+            Optional<OpenOffer> openOffer = openOfferManager.getOpenOffer(tradeId);
+            if (openOffer.isEmpty() || !openOffer.get().isAvailable()) {
+                Optional<Trade> trade = getOpenOrClosedTrade(tradeId);
+                if (trade.isEmpty() || !request.getTakerPubKeyRing().equals(trade.get().getTaker().getPubKeyRing())) {
+                    sendAckMessage(sender, request.getTakerPubKeyRing(), request, false, "The offer with ID " + tradeId + " " + Offer.OFFER_UNAVAILABLE_MSG, null);
+                }
+                return false;
+            }
+            if (openOffer.get().getOffer().getPubKeyRing().equals(request.getTakerPubKeyRing())) return false;
+            return openOffer.get().getChallenge() == null
+                    || HavenoUtils.getChallengeHash(openOffer.get().getChallenge()).equals(HavenoUtils.getChallengeHash(request.getChallenge()));
+        }
+
+        if (thisAddress.equals(request.getArbitratorNodeAddress())) {
+            Arbitrator arbitrator = user.getRegisteredArbitrator();
+            if (arbitrator == null || !thisAddress.equals(arbitrator.getNodeAddress())) return false;
+            Optional<Offer> offer = offerBookService.getOffers().stream().filter(e -> tradeId.equals(e.getId())).findFirst();
+            if (offer.isEmpty() || !offer.get().getOwnerNodeAddress().equals(request.getMakerNodeAddress())) return false;
+            // recheck the signing arbitrator before admitting the trade request
+            if (offer.get().getOfferPayload().getArbitratorSignature() == null) return false;
+            NodeAddress signerAddress = offer.get().getOfferPayload().getArbitratorSigner();
+            Arbitrator signer = thisAddress.equals(signerAddress) ? arbitrator : user.getAcceptedArbitratorByAddress(signerAddress);
+            if (signer == null || !HavenoUtils.isArbitratorSignatureValid(offer.get().getOfferPayload(), signer)) return false;
+            if (offer.get().getChallengeHash() != null && !offer.get().getChallengeHash().equals(HavenoUtils.getChallengeHash(request.getChallenge()))) return false;
+            if (!HavenoUtils.isGeneralPrivateOffersEnabled() && offer.get().isPrivateOffer() && !offer.get().hasBuyerAsTakerWithoutDeposit()) return false;
+            Optional<Trade> trade = getOpenOrClosedTrade(tradeId);
+            if (trade.isPresent() && (!(trade.get() instanceof ArbitratorTrade) || !hasOpenTrade(trade.get()))) return false;
+            if (sender.equals(request.getMakerNodeAddress())) {
+                return message.getSignaturePubKey().equals(offer.get().getPubKeyRing().getSignaturePubKey());
+            }
+            return trade.isPresent() && sender.equals(trade.get().getTaker().getNodeAddress())
+                    && trade.get().getTaker().getPubKeyRing() != null
+                    && message.getSignaturePubKey().equals(trade.get().getTaker().getPubKeyRing().getSignaturePubKey());
+        }
+
+        if (thisAddress.equals(request.getTakerNodeAddress()) && getOpenTrade(tradeId).filter(t -> t instanceof TakerTrade).isPresent()) {
+            Arbitrator arbitrator = user.getAcceptedArbitratorByAddress(sender);
+            return arbitrator != null && sender.equals(request.getArbitratorNodeAddress())
+                    && message.getSignaturePubKey().equals(arbitrator.getPubKeyRing().getSignaturePubKey());
+        }
+        return false;
+    }
 
     ///////////////////////////////////////////////////////////////////////////////////////////
     // Lifecycle
@@ -387,12 +466,7 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
     public void onShutDownStarted() {
         log.info("{}.onShutDownStarted()", getClass().getSimpleName());
         isShutDownStarted = true;
-
-        // skip trade shut down if not initialized
-        if (!HavenoUtils.isSeedNode() && !tradesInitialized.get()) {
-            log.warn("Skipping start trade shut down because trades were not initialized");
-            return;
-        }
+        initTradeRequestExecutor.shutdownNow();
 
         // collect trades to prepare for shut down
         List<Trade> trades = getAllTrades();
@@ -400,6 +474,7 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
         // prepare to shut down trades in parallel
         Set<Runnable> tasks = new HashSet<Runnable>();
         for (Trade trade : trades) tasks.add(() -> {
+            if (!trade.isInitialized()) return;
             try {
                 trade.onShutDownStarted();
             } catch (Exception e) {
@@ -418,17 +493,12 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
     public void shutDown() {
         log.info("Shutting down {}", getClass().getSimpleName());
         isShutDown = true;
+        initTradeRequestExecutor.shutdownNow();
         closeAllTrades();
         closedTradableManager.shutDown();
     }
 
     private void closeAllTrades() {
-
-        // skip trade shut down if not initialized
-        if (!HavenoUtils.isSeedNode() && !tradesInitialized.get()) {
-            log.warn("Skipping trade shut down because trades were not initialized");
-            return;
-        }
 
         // collect trades to shutdown
         List<Trade> trades = getAllTrades();
@@ -436,6 +506,7 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
         // shut down trades in parallel
         Set<Runnable> tasks = new HashSet<Runnable>();
         for (Trade trade : trades) tasks.add(() -> {
+            if (!trade.isInitialized()) return;
             try {
                 trade.shutDown();
             } catch (Exception e) {
@@ -484,14 +555,14 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
 
             // remove trades duplicated across stores by an interrupted move
             removeDuplicateTrades(trades);
+            resumeInterruptedTradeMoves();
 
             // initialize trades in parallel
             int threadPoolSize = 10;
             Set<Runnable> initTradeTasks = new HashSet<Runnable>();
             Set<Trade> tradesToSkip = new HashSet<Trade>();
-            Set<Trade> uninitializedTrades = new HashSet<Trade>();
             for (Trade trade : trades) {
-                initTradeTasks.add(getInitTradeTask(trade, tradesToSkip, uninitializedTrades));
+                initTradeTasks.add(getInitTradeTask(trade, tradesToSkip));
             };
             ThreadUtils.awaitTasks(initTradeTasks, threadPoolSize);
             log.info("Done initializing trades");
@@ -499,6 +570,47 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
 
             // remove skipped trades
             trades.removeAll(tradesToSkip);
+
+            // repair main wallet reservations before offers or UI actions can spend its outputs
+            if (!HavenoUtils.isSeedNode()) {
+                try {
+                    xmrWalletService.fixReservedOutputs();
+                } catch (Exception e) {
+                    log.warn("Error repairing reserved outputs before trade wallet initialization: {}\n", e.getMessage(), e);
+                }
+            }
+
+            // open trade wallets off the setup thread after all protocols have registered their listeners
+            ThreadUtils.submitToPool(() -> initTradeWallets(trades));
+        } catch (Exception e) {
+            log.warn("Error initializing trades: {}\n", e.getMessage(), e);
+            if (!isShutDownStarted) tradeInitializationFuture.completeExceptionally(e);
+        }
+    }
+
+    private void initTradeWallets(List<Trade> trades) {
+        try {
+            Set<Trade> uninitializedTrades = new HashSet<Trade>();
+            Set<Runnable> initWalletTasks = new HashSet<Runnable>();
+            for (Trade trade : trades) {
+                initWalletTasks.add(() -> {
+                    if (isShutDownStarted || trade.getInitError() != null) return;
+                    try {
+                        trade.initializeWallet();
+
+                        // record if protocol didn't initialize, except closed trades, which are terminal
+                        if (!trade.isDepositsPublished() && !closedTradableManager.getClosedTrades().contains(trade)) {
+                            synchronized (uninitializedTrades) {
+                                uninitializedTrades.add(trade);
+                            }
+                        }
+                    } catch (Exception e) {
+                        handleTradeInitializationError(trade, e);
+                    }
+                });
+            }
+            ThreadUtils.awaitTasks(initWalletTasks, 10);
+            if (isShutDownStarted) return;
 
             // process after all trades initialized
             if (!HavenoUtils.isSeedNode()) {
@@ -531,7 +643,9 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
             // notify that persisted trades initialized
             log.info("Done postprocessing after initializing trades");
             if (isShutDownStarted) return;
-            tradesInitialized.set(true);
+            UserThread.execute(() -> {
+                if (!isShutDownStarted) tradesInitialized.set(true);
+            });
             getObservableList().addListener((ListChangeListener<Trade>) change -> onTradesChanged());
             onTradesChanged();
 
@@ -542,12 +656,14 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
             String referralId = referralIdService.getOptionalReferralId().orElse(null);
             boolean isTorNetworkNode = p2PService.getNetworkNode() instanceof TorNetworkNode;
             tradeStatisticsManager.maybePublishTradeStatistics(nonFailedTrades, referralId, isTorNetworkNode);
+            if (!isShutDownStarted) tradeInitializationFuture.complete(null);
         } catch (Exception e) {
             log.warn("Error initializing trades: {}\n", e.getMessage(), e);
+            if (!isShutDownStarted) tradeInitializationFuture.completeExceptionally(e);
         }
     }
 
-    private Runnable getInitTradeTask(Trade trade, Set<Trade> tradesToSkip, Set<Trade> uninitializedTrades) {
+    private Runnable getInitTradeTask(Trade trade, Set<Trade> tradesToSkip) {
         return () -> {
             try {
 
@@ -580,26 +696,22 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
                 }
 
                 // initialize trade
-                initTrade(trade);
-
-                // record if protocol didn't initialize, except closed trades, which are terminal
-                if (!trade.isDepositsPublished() && !closedTradableManager.getClosedTrades().contains(trade)) {
-                    synchronized (uninitializedTrades) {
-                        uninitializedTrades.add(trade);
-                    }
-                }
+                initTrade(trade, false);
             } catch (Exception e) {
-                if (!isShutDownStarted) {
-                    log.warn("Error initializing {} {}: {}\n", trade.getClass().getSimpleName(), trade.getId(), e.getMessage(), e);
-                    trade.setInitError(e);
-                    trade.prependErrorMessage(e.getMessage());
-                }
+                handleTradeInitializationError(trade, e);
             }
         };
     }
 
+    private void handleTradeInitializationError(Trade trade, Exception e) {
+        if (isShutDownStarted) return;
+        log.warn("Error initializing {} {}: {}\n", trade.getClass().getSimpleName(), trade.getId(), e.getMessage(), e);
+        trade.setInitError(e);
+        trade.prependErrorMessage(e.getMessage());
+    }
+
     // remove trades with duplicate uids from their stores, which can happen when a move between stores is interrupted
-    // by shutdown. keep the closed copy over pending over failed; error handling re-converges a kept pending copy on init
+    // by shutdown. prefer the latest completion transition, then completed closed over pending over failed
     private void removeDuplicateTrades(List<Trade> trades) {
         Map<String, Trade> tradesByUid = new HashMap<String, Trade>();
         for (Trade trade : new ArrayList<Trade>(trades)) {
@@ -608,7 +720,8 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
                 tradesByUid.put(trade.getUid(), trade);
                 continue;
             }
-            Trade duplicate = getStorePriority(trade) > getStorePriority(other) ? other : trade;
+            int revisionOrder = Long.compare(trade.getCompletedRevision(), other.getCompletedRevision());
+            Trade duplicate = revisionOrder > 0 || (revisionOrder == 0 && getStorePriority(trade) > getStorePriority(other)) ? other : trade;
             if (duplicate == other) tradesByUid.put(trade.getUid(), trade);
             log.warn("Removing {} {} with duplicate uid from its store. That should never happen. uid={}", duplicate.getClass().getSimpleName(), duplicate.getId(), duplicate.getUid());
             removeDuplicateTrade(duplicate);
@@ -617,9 +730,19 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
     }
 
     private int getStorePriority(Trade trade) {
-        if (closedTradableManager.getClosedTrades().contains(trade)) return 2;
-        if (failedTradesManager.getObservableList().contains(trade)) return 0;
-        return 1; // pending
+        if (closedTradableManager.getClosedTrades().contains(trade)) return trade.isReopened() ? 0 : 3;
+        if (failedTradesManager.getObservableList().contains(trade)) return 1;
+        return 2; // pending
+    }
+
+    private void resumeInterruptedTradeMoves() {
+        for (Trade trade : closedTradableManager.getClosedTrades()) {
+            synchronized (trade) {
+                if (!trade.isReopened()) continue;
+                addTrade(trade); // initialization follows once all interrupted moves have been recovered
+                persistReopenedTrade(trade);
+            }
+        }
     }
 
     // remove a duplicate trade from whichever store holds it
@@ -630,9 +753,14 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
     }
 
     private void initTrade(Trade trade) {
+        initTrade(trade, true);
+    }
+
+    private void initTrade(Trade trade, boolean initializeWallet) {
         if (isShutDown) return;
         if (getTradeProtocol(trade) != null) return;
         initTradeAndProtocol(trade, createTradeProtocol(trade));
+        if (initializeWallet) trade.initializeWallet();
         requestPersistence();
     }
 
@@ -649,13 +777,17 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
         persistenceManager.persistNow(completeHandler);
     }
 
+    public void persistNowAndWait() {
+        persistenceManager.persistNowAndWait();
+    }
+
     /**
      * Persists a mutation of the given trade to whichever container owns it: post-close mutations
      * (payout/dispute state, ack state) go to the closed-trades log, failed trades to the failed-trades
      * store, the rest to the pending store.
      */
     public void requestPersistence(Trade trade) {
-        if (closedTradableManager.getClosedTrades().contains(trade)) { // by instance, since a failed trade can share the id of a closed trade
+        if (isClosedTradeOwner(trade)) {
             closedTradableManager.persistClosedTrade(trade);
         } else if (failedTradesManager.getObservableList().contains(trade)) {
             failedTradesManager.requestPersistence();
@@ -665,12 +797,20 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
     }
 
     public void persistNow(Trade trade, @Nullable Runnable completeHandler) {
-        if (closedTradableManager.getClosedTrades().contains(trade)) {
+        if (isClosedTradeOwner(trade)) {
             closedTradableManager.persistClosedTrade(trade); // durable (or queued for retry) on return
             if (completeHandler != null) completeHandler.run();
+        } else if (failedTradesManager.getObservableList().contains(trade)) {
+            failedTradesManager.persistNow(completeHandler);
         } else {
             persistNow(completeHandler);
         }
+    }
+
+    private boolean isClosedTradeOwner(Trade trade) {
+        // a reopened trade can retain a closed recovery copy until its pending write succeeds
+        return closedTradableManager.getClosedTrades().contains(trade)
+                && (trade.isCompleted() || !hasTradeInstance(trade));
     }
 
     private void handleInitTradeRequest(DecryptedMessageWithPubKey decryptedMessageWithPubKey, InitTradeRequest request, NodeAddress sender) {
@@ -702,7 +842,7 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
                 log.warn("Rejecting InitTradeRequest to maker because offer is not available, offerId={}, sender={}", request.getOfferId(), sender);
                 Optional<Trade> existingTrade = getOpenOrClosedTrade(request.getOfferId());
                 boolean isCurrentTaker = existingTrade.isPresent() && request.getTakerPubKeyRing().equals(existingTrade.get().getTaker().getPubKeyRing());
-                if (!isCurrentTaker) sendAckMessage(sender, request.getTakerPubKeyRing(), request, false, "The offer with ID " + request.getOfferId() + " is already taken or unavailable", null); // skip nack on duplicate request from current taker
+                if (!isCurrentTaker) sendAckMessage(sender, request.getTakerPubKeyRing(), request, false, "The offer with ID " + request.getOfferId() + " " + Offer.OFFER_UNAVAILABLE_MSG, null); // skip nack on duplicate request from current taker
                 return;
             }
             OpenOffer openOffer = openOfferOptional.get();
@@ -773,17 +913,35 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
             trade.getSelf().setReserveTxHex(openOffer.getReserveTxHex());
             trade.getSelf().setReserveTxKey(openOffer.getReserveTxKey());
             trade.getSelf().setReserveTxKeyImages(offer.getOfferPayload().getReserveTxKeyImages());
-            try {
-                addMakerTrade(trade);
-            } catch (IllegalArgumentException e) {
-                sendAckMessage(sender, request.getTakerPubKeyRing(), request, false, e.getMessage(), null);
+
+            // claim the offer atomically with cancellation
+            if (!openOfferManager.reserveOpenOffer(openOffer)) {
+                sendAckMessage(sender, request.getTakerPubKeyRing(), request, false, "The offer with ID " + request.getOfferId() + " " + Offer.OFFER_UNAVAILABLE_MSG, null);
                 return;
             }
 
-            // reserve and initialize only after the payment amount has been claimed
-            openOfferManager.reserveOpenOffer(openOffer);
-            shutDownPriorFailedTrades(request.getOfferId());
+            boolean tradeAdded = false;
+            boolean ambiguousPaymentRejected = false;
             try {
+                addMakerTrade(trade);
+                tradeAdded = true;
+            } catch (AmbiguousPaymentException e) {
+                sendAckMessage(sender, request.getTakerPubKeyRing(), request, false, e.getMessage(), null);
+                ambiguousPaymentRejected = true;
+            } catch (IllegalArgumentException e) {
+                sendAckMessage(sender, request.getTakerPubKeyRing(), request, false, e.getMessage(), null);
+                return;
+            } finally {
+                if (!tradeAdded) openOfferManager.unreserveOpenOffer(openOffer);
+            }
+            if (ambiguousPaymentRejected) {
+                notifyAmbiguousPaymentRejected(offer.getId());
+                return;
+            }
+
+            // initialize only after the offer and payment amount have been claimed
+            try {
+                shutDownPriorFailedTrades(request.getOfferId());
                 initTradeAndProtocol(trade, createTradeProtocol(trade));
             } catch (Exception e) {
                 log.warn("Maker error initializing trade protocol, tradeId={}", trade.getId(), e);
@@ -1063,6 +1221,7 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
                 user,
                 mediatorManager,
                 tradeStatisticsManager,
+                processModelServiceProvider.getAccountAgeWitnessService(),
                 isTakerApiUser,
                 paymentAccountId,
                 tradeAmount,
@@ -1088,14 +1247,28 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
 
     // If trade was completed (closed without fault but might be closed by a dispute) we move it to the closed trades
     public void onTradeCompleted(Trade trade) {
-        if (trade.isCompleted()) throw new RuntimeException("Trade " + trade.getId() + " was already completed");
-        // Mark completed BEFORE adding: add() synchronously appends a snapshot to the closed log,
-        // so this persisted flag must already be set. Do not reorder.
-        trade.setCompleted(true);
-        closedTradableManager.add(trade);
-        removeTrade(trade);
+        synchronized (trade) {
+            if (trade.isCompleted()) return; // already completed, e.g. automatically
+            // Mark completed BEFORE adding: add() synchronously appends a snapshot to the closed log,
+            // so this persisted flag must already be set. Do not reorder.
+            trade.setCompleted(true);
+            closedTradableManager.add(trade);
+            removeTrade(trade);
+        }
         xmrWalletService.swapPayoutAddressEntryToAvailable(trade.getId()); // TODO The address entry should have been removed already. Check and if its the case remove that.
         requestPersistence();
+    }
+
+    // complete undisputed trades which settled normally or were canceled once their payout is unlocked
+    private void autoCompleteTrades() {
+        if (isShutDownStarted || !HavenoUtils.preferences.isAutoCompleteTrades()) return;
+        if (!p2PService.getMailboxMessageService().getIsInitializedProperty().get()) return; // a mailbox message from before startup can still open a dispute
+        for (Trade trade : getOpenTrades()) {
+            boolean isSettled = trade.isCanceled() || (trade.isBuyer() ? trade.isPaymentReceivedMessageProcessed() : trade.isPaymentReceived()); // buyer awaits the seller's message
+            if (!isSettled || !trade.isPayoutUnlocked() || trade.getDisputeState().isDisputed()) continue;
+            log.info("Completing {} {} automatically", trade.getClass().getSimpleName(), trade.getShortId());
+            onTradeCompleted(trade);
+        }
     }
 
     public void unregisterTrade(Trade trade) {
@@ -1156,9 +1329,13 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
 
             @Override
             public void onMinuteTick() {
-                ThreadUtils.submitToPool(() -> updateTradePeriodState()); // update trade period off main thread
+                ThreadUtils.submitToPool(() -> { // update trades off main thread
+                    updateTradePeriodState();
+                    autoCompleteTrades();
+                });
             }
         });
+        HavenoUtils.preferences.getAutoCompleteTradesProperty().addListener((observable, oldValue, newValue) -> ThreadUtils.submitToPool(() -> autoCompleteTrades())); // apply as soon as enabled
     }
 
     // TODO: could use monerod.getBlocksByHeight() to more efficiently update trade period state
@@ -1222,12 +1399,34 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
     }
 
     public void onMoveClosedTradeToPendingTrades(Trade trade) {
-        log.warn("Moving {} {} from closed trades to pending trades", trade.getClass().getSimpleName(), trade.getShortId());
-        trade.setCompleted(false);
-        addTradeToPendingTrades(trade);
-        // tombstone the closed log only once the pending store is durable; the reverse order has
-        // a crash window where the trade exists in neither store
-        persistNow(() -> closedTradableManager.removeTrade(trade));
+        synchronized (trade) {
+            log.warn("Moving {} {} from closed trades to pending trades", trade.getClass().getSimpleName(), trade.getShortId());
+            trade.setCompleted(false);
+            closedTradableManager.persistClosedTrade(trade);
+            addTradeToPendingTrades(trade);
+            persistReopenedTrade(trade);
+        }
+    }
+
+    private void persistReopenedTrade(Trade trade) {
+        try {
+            // the ordinary persistence callback also runs on failure, so require a successful write
+            persistenceManager.persistNowAndWait();
+        } catch (RuntimeException e) {
+            log.error("Could not persist reopened trade {}; retaining its closed record for recovery", trade.getId(), e);
+            requestPersistence();
+            UserThread.runAfter(() -> ThreadUtils.execute(() -> retryReopenedTrade(trade), trade.getId()), 30);
+            return;
+        }
+        closedTradableManager.removeTrade(trade);
+    }
+
+    void retryReopenedTrade(Trade trade) {
+        synchronized (trade) {
+            if (isShutDownStarted || !trade.isReopened() || !hasOpenTrade(trade)
+                    || !closedTradableManager.getClosedTrades().contains(trade)) return;
+            persistReopenedTrade(trade);
+        }
     }
 
     private void removeFailedTrade(Trade trade) {
@@ -1276,7 +1475,7 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
                 try {
                     initTrade(trade);
                 } catch (Exception e) {
-                    log.warn("Error initializing {} {} on move to pending trades", trade.getClass().getSimpleName(), trade.getShortId(), e);
+                    handleTradeInitializationError(trade, e);
                 }
             });
         }
@@ -1534,6 +1733,13 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
         }
     }
 
+    public List<Trade> getFailedTrades() {
+        List<Trade> failedTrades = failedTradesManager.getObservableList();
+        synchronized (failedTrades) {
+            return ImmutableList.copyOf(failedTrades);
+        }
+    }
+
     public List<Trade> getClosedTrades() {
         return closedTradableManager.getClosedTrades();
     }
@@ -1550,6 +1756,20 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
 
     public Optional<Trade> getFailedTrade(String tradeId) {
         return failedTradesManager.getTradeById(tradeId);
+    }
+
+    public void addAmbiguousPaymentRejectedListener(Consumer<String> listener) {
+        ambiguousPaymentRejectedListeners.add(listener);
+    }
+
+    private void notifyAmbiguousPaymentRejected(String offerId) {
+        ambiguousPaymentRejectedListeners.forEach(listener -> {
+            try {
+                listener.accept(offerId);
+            } catch (RuntimeException e) {
+                log.warn("Failed to notify ambiguous payment rejection listener for offer {}: {}", offerId, e.getMessage());
+            }
+        });
     }
 
     private void addTrade(Trade trade) {
@@ -1576,31 +1796,45 @@ public class TradeManager implements PersistedDataHost, DecryptedDirectMessageLi
         synchronized (tradableList.getList()) {
             Volume volume = trade.getVolume(price);
             checkArgument(price > 0 && volume != null, "Cannot determine trade payment amount");
-            List<Trade> trades = new ArrayList<>(tradableList.getList());
-            trades.addAll(closedTradableManager.getClosedTrades());
-            ObservableList<Trade> failedTrades = failedTradesManager.getObservableList();
-            synchronized (failedTrades) {
-                // Retain failed deposits while cleanup is pending, deposits are published, or a wallet remains.
-                // Check wallet files without taking the wallet lock while holding the trade-list locks.
-                failedTrades.stream()
-                        .filter(Trade::isDepositRequested)
-                        .filter(t -> t.isProtocolErrorHandlingScheduled() || t.isDepositsPublished() || t.walletExistsNoSync())
-                        .forEach(trades::add);
-            }
-            for (Trade other : trades) {
-                if (other == trade || !other.isMaker() || other.isPayoutPublished()) continue;
-                if (other.getOffer().getDirection() != trade.getOffer().getDirection()) continue;
-                if (!other.getOffer().getCounterCurrencyCode().equals(trade.getOffer().getCounterCurrencyCode())) continue;
-                if (!other.getOffer().getOfferPayload().getMakerPaymentAccountId().equals(trade.getOffer().getOfferPayload().getMakerPaymentAccountId())) continue;
-                Volume otherVolume = other.getVolume();
-                if (otherVolume != null && otherVolume.getValue() != volume.getValue()) continue;
+            Trade other = findAmbiguousPaymentTrade(trade.getOffer(), volume, trade);
+            if (other != null) {
                 log.warn("Rejecting ambiguous maker payment, tradeId={}, conflictingTradeId={}, paymentAmount={} {}",
                         trade.getId(), other.getId(), volume, volume.getCurrencyCode());
-                throw new IllegalArgumentException("The maker already has an unresolved trade with this payment amount and payment account. Please choose a different amount or try again later.");
+                throw new AmbiguousPaymentException("This offer is temporarily unavailable for the selected amount. Please choose a different amount or try again later.");
             }
             // Keep repricing atomic with admission, including the arbitrator's final price.
             trade.setPrice(price);
         }
+    }
+
+    public boolean hasAmbiguousPayment(Offer offer, Volume volume) {
+        synchronized (tradableList.getList()) {
+            return findAmbiguousPaymentTrade(offer, volume, null) != null;
+        }
+    }
+
+    @Nullable
+    private Trade findAmbiguousPaymentTrade(Offer offer, Volume volume, Trade excludedTrade) {
+        List<Trade> trades = new ArrayList<>(tradableList.getList());
+        trades.addAll(closedTradableManager.getClosedTrades());
+        ObservableList<Trade> failedTrades = failedTradesManager.getObservableList();
+        synchronized (failedTrades) {
+            // Retain failed deposits while cleanup is pending, deposits are published, or a wallet remains.
+            // Check wallet files without taking the wallet lock while holding the trade-list locks.
+            failedTrades.stream()
+                    .filter(Trade::isDepositRequested)
+                    .filter(t -> t.isProtocolErrorHandlingScheduled() || t.isDepositsPublished() || t.walletExistsNoSync())
+                    .forEach(trades::add);
+        }
+        for (Trade other : trades) {
+            if (other == excludedTrade || !other.isMaker() || other.isPayoutPublished()) continue;
+            if (other.getOffer().getDirection() != offer.getDirection()) continue;
+            if (!other.getOffer().getCounterCurrencyCode().equals(offer.getCounterCurrencyCode())) continue;
+            if (!other.getOffer().getMakerPaymentAccountId().equals(offer.getMakerPaymentAccountId())) continue;
+            Volume otherVolume = other.getVolume();
+            if (otherVolume == null || otherVolume.getValue() == volume.getValue()) return other;
+        }
+        return null;
     }
 
     // TODO Remove once tradableList is refactored to a final field

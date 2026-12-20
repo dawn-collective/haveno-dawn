@@ -22,17 +22,19 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonElement;
 import com.google.zxing.BarcodeFormat;
+import com.google.zxing.EncodeHintType;
 import com.google.zxing.client.j2se.MatrixToImageWriter;
 import com.google.zxing.common.BitMatrix;
 import com.google.zxing.qrcode.QRCodeWriter;
 
 import de.jensd.fx.glyphs.materialdesignicons.MaterialDesignIcon;
 import de.jensd.fx.glyphs.materialdesignicons.MaterialDesignIconView;
+import haveno.common.BackgroundTimer;
+import haveno.common.ThreadUtils;
+import haveno.common.Timer;
 import haveno.common.UserThread;
 import haveno.common.config.Config;
-import haveno.common.file.CorruptedStorageFileHandler;
-import haveno.common.persistence.PersistenceManager;
-import haveno.common.proto.persistable.PersistableEnvelope;
+import haveno.common.file.FileUtil;
 import haveno.common.proto.persistable.PersistenceProtoResolver;
 import haveno.common.util.Tuple2;
 import haveno.common.util.Tuple3;
@@ -50,7 +52,6 @@ import haveno.core.locale.TradeCurrency;
 import haveno.core.payment.PaymentAccount;
 import haveno.core.payment.PaymentAccountList;
 import haveno.core.payment.payload.PaymentMethod;
-import haveno.core.provider.price.MarketPrice;
 import haveno.core.provider.price.PriceFeedService;
 import haveno.core.trade.HavenoUtils;
 import haveno.core.trade.Trade;
@@ -69,6 +70,8 @@ import haveno.desktop.main.account.AccountView;
 import haveno.desktop.main.account.content.traditionalaccounts.TraditionalAccountsView;
 import haveno.desktop.main.overlays.popups.Popup;
 import haveno.network.p2p.P2PService;
+import javafx.animation.AnimationTimer;
+import javafx.animation.PauseTransition;
 import javafx.application.Platform;
 import javafx.beans.InvalidationListener;
 import javafx.beans.binding.Bindings;
@@ -78,17 +81,24 @@ import javafx.collections.FXCollections;
 import javafx.collections.ListChangeListener;
 import javafx.collections.ObservableList;
 import javafx.collections.transformation.FilteredList;
+import javafx.css.PseudoClass;
+import javafx.event.ActionEvent;
+import javafx.event.EventHandler;
 import javafx.geometry.Bounds;
 import javafx.geometry.HPos;
 import javafx.geometry.Insets;
 import javafx.geometry.Orientation;
 import javafx.geometry.Pos;
+import javafx.geometry.Rectangle2D;
 import javafx.scene.AccessibleRole;
 import javafx.scene.Cursor;
 import javafx.scene.Node;
+import javafx.scene.Parent;
 import javafx.scene.Scene;
+import javafx.scene.control.ButtonBase;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.ContentDisplay;
+import javafx.scene.control.ContextMenu;
 import javafx.scene.control.DatePicker;
 import javafx.scene.control.Label;
 import javafx.scene.control.Labeled;
@@ -122,12 +132,12 @@ import javafx.scene.shape.Rectangle;
 import javafx.scene.text.Text;
 import javafx.stage.DirectoryChooser;
 import javafx.stage.FileChooser;
-import javafx.stage.Modality;
 import javafx.stage.Screen;
 import javafx.stage.Stage;
-import javafx.stage.StageStyle;
 import javafx.stage.Window;
+import javafx.stage.WindowEvent;
 import javafx.util.Callback;
+import javafx.util.Duration;
 import javafx.util.StringConverter;
 import lombok.extern.slf4j.Slf4j;
 import monero.common.MoneroUtils;
@@ -139,23 +149,25 @@ import org.apache.commons.lang3.StringUtils;
 import org.bitcoinj.core.Coin;
 import org.jetbrains.annotations.NotNull;
 
+import javax.annotation.Nullable;
+
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStreamWriter;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.math.BigInteger;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Paths;
-import java.text.DecimalFormat;
 import java.time.LocalDate;
-import java.text.NumberFormat;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Currency;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -165,9 +177,14 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -176,6 +193,8 @@ import static haveno.desktop.util.FormBuilder.addTopLabelComboBoxComboBox;
 @Slf4j
 public class GUIUtil {
     public final static String SHOW_ALL_FLAG = "list.currency.showAll"; // Used for accessing the i18n resource
+    public final static String SHOW_FIAT_FLAG = "list.currency.showFiat";
+    public final static String SHOW_CRYPTO_FLAG = "list.currency.showCrypto";
     public final static String EDIT_FLAG = "list.currency.editList"; // Used for accessing the i18n resource
 
     public final static String OPEN_WEB_PAGE_KEY = "warnOpenURLWhenTorEnabled";
@@ -219,21 +238,32 @@ public class GUIUtil {
     public static void exportAccounts(ArrayList<PaymentAccount> accounts,
                                       String fileName,
                                       Preferences preferences,
-                                      Stage stage,
-                                      PersistenceProtoResolver persistenceProtoResolver,
-                                      CorruptedStorageFileHandler corruptedStorageFileHandler) {
+                                      Stage stage) {
         if (!accounts.isEmpty()) {
             String directory = getDirectoryFromChooser(preferences, stage);
             if (!directory.isEmpty()) {
-                PersistenceManager<PersistableEnvelope> persistenceManager = new PersistenceManager<>(new File(directory), persistenceProtoResolver, corruptedStorageFileHandler, null);
-                PaymentAccountList paymentAccounts = new PaymentAccountList(accounts);
-                persistenceManager.initialize(paymentAccounts, fileName, PersistenceManager.Source.PRIVATE_LOW_PRIO);
-                persistenceManager.persistNow(() -> {
-                    persistenceManager.shutdown();
-                    new Popup().feedback(Res.get("guiUtil.accountExport.savedToPath",
-                            Paths.get(directory, fileName).toAbsolutePath()))
-                            .show();
-                });
+                File file = new File(directory, fileName);
+                byte[] serialized;
+                try {
+                    // snapshot mutable accounts on the user thread before queuing the write
+                    ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+                    new PaymentAccountList(accounts).toProtoMessage().writeDelimitedTo(outputStream);
+                    serialized = outputStream.toByteArray();
+                } catch (Exception e) {
+                    log.error("Exporting accounts to {} failed", file, e);
+                    new Popup().warning(Res.get("guiUtil.accountExport.saveFailed", file.getAbsolutePath(), e.getMessage())).show();
+                    return;
+                }
+                ThreadUtils.execute(() -> {
+                    try {
+                        FileUtil.writeAtomically(file.toPath(), serialized);
+                    } catch (Exception e) {
+                        log.error("Exporting accounts to {} failed", file, e);
+                        UserThread.execute(() -> new Popup().warning(Res.get("guiUtil.accountExport.saveFailed", file.getAbsolutePath(), e.getMessage())).show());
+                        return;
+                    }
+                    UserThread.execute(() -> new Popup().feedback(Res.get("guiUtil.accountExport.savedToPath", file.getAbsolutePath())).show());
+                }, "PaymentAccountIO");
             }
         } else {
             new Popup().warning(Res.get("guiUtil.accountExport.noAccountSetup")).show();
@@ -244,8 +274,7 @@ public class GUIUtil {
                                       String fileName,
                                       Preferences preferences,
                                       Stage stage,
-                                      PersistenceProtoResolver persistenceProtoResolver,
-                                      CorruptedStorageFileHandler corruptedStorageFileHandler) {
+                                      PersistenceProtoResolver persistenceProtoResolver) {
         FileChooser fileChooser = new FileChooser();
         File initDir = new File(preferences.getDirectoryChooserPath());
         if (initDir.isDirectory()) {
@@ -255,30 +284,35 @@ public class GUIUtil {
         File file = fileChooser.showOpenDialog(stage.getOwner());
         if (file != null) {
             String path = file.getAbsolutePath();
-            if (Paths.get(path).getFileName().toString().equals(fileName)) {
-                String directory = Paths.get(path).getParent().toString();
-                preferences.setDirectoryChooserPath(directory);
-                PersistenceManager<PaymentAccountList> persistenceManager = new PersistenceManager<>(new File(directory), persistenceProtoResolver, corruptedStorageFileHandler, null);
-                persistenceManager.readPersisted(fileName, persisted -> {
-                            StringBuilder msg = new StringBuilder();
-                            HashSet<PaymentAccount> paymentAccounts = new HashSet<>();
-                            synchronized (persisted.getList()) {
-                                persisted.getList().forEach(paymentAccount -> {
-                                    String id = paymentAccount.getId();
-                                    if (user.getPaymentAccount(id) == null) {
-                                        paymentAccounts.add(paymentAccount);
-                                        msg.append(Res.get("guiUtil.accountExport.tradingAccount", id));
-                                    } else {
-                                        msg.append(Res.get("guiUtil.accountImport.noImport", id));
-                                    }
-                                });
-                            }
-                            user.addImportedPaymentAccounts(paymentAccounts);
-                            new Popup().feedback(Res.get("guiUtil.accountImport.imported", path, msg)).show();
-                        },
-                        () -> {
-                            new Popup().warning(Res.get("guiUtil.accountImport.noAccountsFound", path, fileName)).show();
-                        });
+            if (file.getName().equals(fileName)) {
+                preferences.setDirectoryChooserPath(file.getParent());
+                ThreadUtils.execute(() -> {
+                    PaymentAccountList persisted;
+                    try (FileInputStream inputStream = new FileInputStream(file)) {
+                        persisted = (PaymentAccountList) persistenceProtoResolver.fromProto(protobuf.PersistableEnvelope.parseDelimitedFrom(inputStream));
+                    } catch (Exception e) {
+                        log.error("Importing accounts from {} failed", path, e);
+                        UserThread.execute(() -> new Popup().warning(Res.get("guiUtil.accountImport.failed", path, e.getMessage())).show());
+                        return;
+                    }
+                    UserThread.execute(() -> {
+                        StringBuilder msg = new StringBuilder();
+                        HashSet<PaymentAccount> paymentAccounts = new HashSet<>();
+                        synchronized (persisted.getList()) {
+                            persisted.getList().forEach(paymentAccount -> {
+                                String id = paymentAccount.getId();
+                                if (user.getPaymentAccount(id) == null) {
+                                    paymentAccounts.add(paymentAccount);
+                                    msg.append(Res.get("guiUtil.accountExport.tradingAccount", id));
+                                } else {
+                                    msg.append(Res.get("guiUtil.accountImport.noImport", id));
+                                }
+                            });
+                        }
+                        user.addImportedPaymentAccounts(paymentAccounts);
+                        new Popup().feedback(Res.get("guiUtil.accountImport.imported", path, msg)).show();
+                    });
+                }, "PaymentAccountIO");
             } else {
                 log.error("The selected file is not the expected file for import. The expected file name is: " + fileName + ".");
             }
@@ -287,9 +321,13 @@ public class GUIUtil {
 
 
     public static byte[] generateQrCodePng(String data, int width, int height) {
+        return generateQrCodePng(data, width, height, Map.of());
+    }
+
+    public static byte[] generateQrCodePng(String data, int width, int height, Map<EncodeHintType, ?> hints) {
         try {
             QRCodeWriter qrCodeWriter = new QRCodeWriter();
-            BitMatrix bitMatrix = qrCodeWriter.encode(data, BarcodeFormat.QR_CODE, width, height);
+            BitMatrix bitMatrix = qrCodeWriter.encode(data, BarcodeFormat.QR_CODE, width, height, hints);
             ByteArrayOutputStream pngOutputStream = new ByteArrayOutputStream();
             MatrixToImageWriter.writeToStream(bitMatrix, "PNG", pngOutputStream);
             return pngOutputStream.toByteArray();
@@ -387,27 +425,39 @@ public class GUIUtil {
 
                     String code = item.tradeCurrency.getCode();
 
-                    boolean isCrypto = CurrencyUtil.isCryptoCurrency(code);
-
                     HBox box = new HBox();
                     box.setSpacing(20);
                     box.setAlignment(Pos.CENTER_LEFT);
                     Label label1 = new AutoTooltipLabel(getCurrencyType(code));
                     label1.getStyleClass().add("currency-label-small");
-                    Label label2 = new AutoTooltipLabel(isCrypto ? item.tradeCurrency.getNameAndCode() : code);
+                    Label label2 = new AutoTooltipLabel(item.tradeCurrency.getNameAndCode());
                     label2.getStyleClass().add("currency-label");
-                    Label label3 = new AutoTooltipLabel(isCrypto ? "" : item.tradeCurrency.getName());
-                    if (!isCrypto) label3.getStyleClass().add("currency-label");
-                    Label label4 = new AutoTooltipLabel();
+                    Label label3 = new AutoTooltipLabel();
 
-                    boolean showOfferCount = false;
-                    String announced; // name-first for screen readers; the visible row leads with the code
+                    boolean showOfferCount = item.numTrades > 0;
+                    if (showOfferCount) {
+                        HBox.setMargin(label3, new Insets(0, 0, 0, NUM_OFFERS_TRANSLATE_X));
+                        label3.getStyleClass().add("offer-label");
+                        label3.setText(item.numTrades + " " + (item.numTrades == 1 ? postFixSingle : postFixMulti));
+                    }
+                    String announcedCount = showOfferCount ? ", " + label3.getText() : "";
+                    String announced; // the code is spelled out for screen readers
 
                     switch (code) {
                         case GUIUtil.SHOW_ALL_FLAG:
                             label1.setText(Res.get("shared.all"));
                             label2.setText(Res.get("list.currency.showAll"));
-                            announced = Res.get("list.currency.showAll");
+                            announced = Res.get("list.currency.showAll") + announcedCount;
+                            break;
+                        case GUIUtil.SHOW_FIAT_FLAG:
+                            label1.setText(Res.get("shared.fiat"));
+                            label2.setText(Res.get("list.currency.showFiat"));
+                            announced = Res.get("list.currency.showFiat") + announcedCount;
+                            break;
+                        case GUIUtil.SHOW_CRYPTO_FLAG:
+                            label1.setText(Res.get("shared.crypto"));
+                            label2.setText(Res.get("list.currency.showCrypto"));
+                            announced = Res.get("list.currency.showCrypto") + announcedCount;
                             break;
                         case GUIUtil.EDIT_FLAG:
                             label1.setText(Res.get("shared.edit"));
@@ -423,21 +473,12 @@ public class GUIUtil {
                                 label1.setGraphic(currencyIcon);
                             }
 
-                            if (item.numTrades > 0) {
-                                Label offersTarget = isCrypto ? label3 : label4;
-                                HBox.setMargin(offersTarget, new Insets(0, 0, 0, NUM_OFFERS_TRANSLATE_X));
-                                offersTarget.getStyleClass().add("offer-label");
-                                offersTarget.setText(item.numTrades + " " + (item.numTrades == 1 ? postFixSingle : postFixMulti));
-                                showOfferCount = true;
-                            }
-                            announced = item.tradeCurrency.getName() + ", " + Accessibility.spellOut(code)
-                                    + (showOfferCount ? ", " + (isCrypto ? label3 : label4).getText() : "");
+                            announced = item.tradeCurrency.getName() + ", " + Accessibility.spellOut(code) + announcedCount;
                     }
 
                     // append the offer pill only when present so the row ends at real content
                     box.getChildren().addAll(label1, label2);
-                    if (!isCrypto) box.getChildren().add(label3);
-                    if (showOfferCount) box.getChildren().add(isCrypto ? label3 : label4);
+                    if (showOfferCount) box.getChildren().add(label3);
 
                     setGraphic(box);
                     setAccessibleRowText(this, box, announced);
@@ -511,7 +552,6 @@ public class GUIUtil {
                 if (item != null && !empty) {
 
                     String code = item.getCode();
-                    boolean isCrypto = CurrencyUtil.isCryptoCurrency(code);
 
                     HBox box = new HBox();
                     box.setSpacing(20);
@@ -519,20 +559,18 @@ public class GUIUtil {
 
                     Label label1 = new AutoTooltipLabel(getCurrencyType(code));
                     label1.getStyleClass().add("currency-label-small");
-                    Label label2 = new AutoTooltipLabel(isCrypto ? item.getNameAndCode() : code);
+                    Label label2 = new AutoTooltipLabel(item.getNameAndCode());
                     label2.getStyleClass().add("currency-label");
-                    Label label3 = new AutoTooltipLabel(isCrypto ? "" : item.getName());
-                    if (!isCrypto) label3.getStyleClass().add("currency-label");
-                    Label label4 = new AutoTooltipLabel();
+                    Label label3 = new AutoTooltipLabel();
 
                     Optional<Integer> offerCountOptional = Optional.ofNullable(offerCounts.get(code));
-                    String announced; // name-first for screen readers; the visible row leads with the code
+                    String announced; // the code is spelled out for screen readers
 
                     switch (code) {
                         case GUIUtil.SHOW_ALL_FLAG:
                             label1.setText(Res.get("shared.all"));
-                            label2.setText(Res.get("list.currency.showAll"));
-                            announced = Res.get("list.currency.showAll");
+                            label2.setText(Res.get("offerbook.anyCurrency"));
+                            announced = Res.get("offerbook.anyCurrency");
                             break;
                         case GUIUtil.EDIT_FLAG:
                             label1.setText(Res.get("shared.edit"));
@@ -548,20 +586,18 @@ public class GUIUtil {
                                 label1.setGraphic(currencyIcon);
                             }
 
-                            Label offersTarget = isCrypto ? label3 : label4;
                             offerCountOptional.ifPresent(numOffers -> {
-                                HBox.setMargin(offersTarget, new Insets(0, 0, 0, NUM_OFFERS_TRANSLATE_X));
-                                offersTarget.getStyleClass().add("offer-label");
-                                offersTarget.setText(numOffers + " " + (numOffers == 1 ? postFixSingle : postFixMulti));
+                                HBox.setMargin(label3, new Insets(0, 0, 0, NUM_OFFERS_TRANSLATE_X));
+                                label3.getStyleClass().add("offer-label");
+                                label3.setText(numOffers + " " + (numOffers == 1 ? postFixSingle : postFixMulti));
                             });
                             announced = item.getName() + ", " + Accessibility.spellOut(code)
-                                    + (offerCountOptional.isPresent() ? ", " + offersTarget.getText() : "");
+                                    + (offerCountOptional.isPresent() ? ", " + label3.getText() : "");
                     }
 
                     // append the offer pill only when present so the row ends at real content
                     box.getChildren().addAll(label1, label2);
-                    if (!isCrypto) box.getChildren().add(label3);
-                    if (offerCountOptional.isPresent()) box.getChildren().add(isCrypto ? label3 : label4);
+                    if (offerCountOptional.isPresent()) box.getChildren().add(label3);
 
                     setGraphic(box);
                     setAccessibleRowText(this, box, announced);
@@ -671,7 +707,7 @@ public class GUIUtil {
                     box.getChildren().addAll(paymentMethod, offerCount);
 
                     if (id.equals(GUIUtil.SHOW_ALL_FLAG)) {
-                        paymentMethod.setText(Res.get("list.currency.showAll"));
+                        paymentMethod.setText(Res.get("offerbook.anyPaymentMethod"));
                     } else {
                         Optional.ofNullable(offerCounts.get(id)).ifPresent(numOffers -> {
                             HBox.setMargin(offerCount, new Insets(0, 0, 0, NUM_OFFERS_TRANSLATE_X));
@@ -696,12 +732,7 @@ public class GUIUtil {
         if (atomicAmount == null || atomicAmount.signum() <= 0 || priceFeedService == null || preferences == null) return null;
         TradeCurrency currency = preferences.getPreferredTradeCurrency();
         if (currency == null) return null;
-        MarketPrice price = priceFeedService.getMarketPrice(currency.getCode());
-        if (price == null || !price.isPriceAvailable()) return null;
-        DecimalFormat format = (DecimalFormat) NumberFormat.getNumberInstance(GlobalSettings.getLocale());
-        format.setMinimumFractionDigits(2);
-        format.setMaximumFractionDigits(2);
-        return "≈ " + format.format(HavenoUtils.atomicUnitsToXmr(atomicAmount) * price.getPrice()) + " " + currency.getCode();
+        return DisplayUtils.formatBalanceEstimate(atomicAmount, priceFeedService.getMarketPrice(currency.getCode()));
     }
 
     public static void updateConfidence(MoneroTx tx,
@@ -764,7 +795,7 @@ public class GUIUtil {
 
         if (DontShowAgainLookup.showAgain(OPEN_WEB_PAGE_KEY)) {
             final String finalTarget = target;
-            new Popup().information(Res.get("guiUtil.openWebBrowser.warning", target))
+            new Popup().nested().information(Res.get("guiUtil.openWebBrowser.warning", target))
                     .actionButtonText(Res.get("guiUtil.openWebBrowser.doOpen"))
                     .onAction(() -> {
                         DontShowAgainLookup.dontShowAgain(OPEN_WEB_PAGE_KEY, true);
@@ -969,39 +1000,114 @@ public class GUIUtil {
         UserThread.execute(node::requestFocus);
     }
 
-    public static void rescanOutputs(Preferences preferences) {
-        try {
-            new Popup().information(Res.get("settings.net.rescanOutputsSuccess"))
-                    .actionButtonText(Res.get("shared.yes"))
-                    .onAction(() -> {
-                        throw new RuntimeException("Rescanning wallet outputs not yet implemented");
-                        //UserThread.runAfter(HavenoApp.getShutDownHandler(), 100, TimeUnit.MILLISECONDS);
-                    })
-                    .closeButtonText(Res.get("shared.cancel"))
-                    .show();
-        } catch (Throwable t) {
-            new Popup().error(Res.get("settings.net.rescanOutputsFailed", t)).show();
-        }
+    // apply the theme to a window's scene and follow theme toggles until the window hides
+    public static void loadWindowStyles(Stage stage, Preferences preferences, boolean devHeader) {
+        Scene scene = stage.getScene();
+        ChangeListener<Number> themeListener = (ov, o, n) -> {
+            CssTheme.loadSceneStyles(scene, n.intValue(), devHeader);
+            scene.setFill(CssTheme.isDarkTheme() ? Color.BLACK : Color.WHITE);
+        };
+        CssTheme.loadSceneStyles(scene, preferences.getCssTheme(), devHeader);
+        preferences.getCssThemeProperty().addListener(themeListener);
+        stage.addEventHandler(WindowEvent.WINDOW_HIDDEN, e -> preferences.getCssThemeProperty().removeListener(themeListener));
     }
 
-    public static void showSelectableTextModal(String title, String text) {
-        TextArea textArea = new TextArea();
-        textArea.setText(text);
-        textArea.setEditable(false);
-        textArea.setWrapText(true);
-        textArea.setPrefSize(800, 600);
-        textArea.getStyleClass().add("window-text-area");
+    public static void showCenteredChatWindow(Stage stage, Scene rootScene) {
+        Window rootSceneWindow = rootScene.getWindow();
+        // use the screen containing the largest part of the application window
+        Rectangle2D screenBounds = Screen.getScreensForRectangle(rootSceneWindow.getX(), rootSceneWindow.getY(),
+                rootSceneWindow.getWidth(), rootSceneWindow.getHeight())
+                .stream().max(Comparator.comparingDouble(screen -> {
+                    Rectangle2D bounds = screen.getBounds();
+                    double width = Math.min(rootSceneWindow.getX() + rootSceneWindow.getWidth(), bounds.getMaxX())
+                            - Math.max(rootSceneWindow.getX(), bounds.getMinX());
+                    double height = Math.min(rootSceneWindow.getY() + rootSceneWindow.getHeight(), bounds.getMaxY())
+                            - Math.max(rootSceneWindow.getY(), bounds.getMinY());
+                    return Math.max(0, width) * Math.max(0, height);
+                })).orElse(Screen.getPrimary()).getVisualBounds();
+        double width = Math.min(Layout.CHAT_WINDOW_WIDTH, Math.min(rootScene.getWidth(), screenBounds.getWidth()));
+        double height = Math.min(Layout.CHAT_WINDOW_HEIGHT, Math.min(rootScene.getHeight(), screenBounds.getHeight()));
+        boolean linux = Utilities.isLinux();
+        // GTK needs a real resize after mapping before the opening minimum can be released
+        double openingWidth = linux ? width - 1 : width;
+        stage.setWidth(width);
+        stage.setHeight(height);
+        stage.setMinWidth(linux ? openingWidth : Layout.CHAT_WINDOW_MIN_WIDTH);
+        stage.setMinHeight(linux ? height : Layout.CHAT_WINDOW_MIN_HEIGHT);
+        // set the native window background before the first frame is rendered
+        stage.getScene().setFill(CssTheme.isDarkTheme() ? Color.BLACK : Color.WHITE);
 
-        Scene scene = new Scene(textArea);
-        CssTheme.loadSceneStyles(scene, CssTheme.getCurrentTheme(), false);
-        Stage stage = new Stage();
-        if (null != title) {
-            stage.setTitle(title);
-        }
-        stage.setScene(scene);
-        stage.initModality(Modality.NONE);
-        stage.initStyle(StageStyle.UTILITY);
+        // center each new chat over the current application window and keep it on-screen
+        double x = Math.round(rootSceneWindow.getX() + rootScene.getX() + (rootScene.getWidth() - width) / 2);
+        double y = Math.round(rootSceneWindow.getY() + rootScene.getY() + (rootScene.getHeight() - height) / 2);
+        stage.setX(Math.max(screenBounds.getMinX(), Math.min(x, screenBounds.getMaxX() - width)));
+        stage.setY(Math.max(screenBounds.getMinY(), Math.min(y, screenBounds.getMaxY() - height)));
+        // hiding a fullscreen window deadlocks JavaFX on macOS while rendering, so leave fullscreen first
+        stage.addEventHandler(WindowEvent.WINDOW_HIDING, e -> {
+            if (stage.isFullScreen()) stage.setFullScreen(false);
+        });
+        // let the chat render before revealing the native window
+        stage.setOpacity(0);
         stage.show();
+        new AnimationTimer() {
+            private int pulses;
+
+            @Override
+            public void handle(long now) {
+                if (!stage.isShowing()) {
+                    stop();
+                    return;
+                }
+                if (++pulses < 3) return;
+                stop();
+                stage.setOpacity(1);
+            }
+        }.start();
+        if (!linux) return;
+
+        PauseTransition settleDelay = new PauseTransition(Duration.millis(300));
+        ChangeListener<Number> boundsListener = (observable, oldValue, newValue) -> settleDelay.playFromStart();
+        EventHandler<WindowEvent> hiddenHandler = new EventHandler<>() {
+            @Override
+            public void handle(WindowEvent event) {
+                settleDelay.stop();
+                stage.widthProperty().removeListener(boundsListener);
+                stage.heightProperty().removeListener(boundsListener);
+                stage.removeEventHandler(WindowEvent.WINDOW_HIDDEN, this);
+                stage.setMinWidth(Layout.CHAT_WINDOW_MIN_WIDTH);
+                stage.setMinHeight(Layout.CHAT_WINDOW_MIN_HEIGHT);
+            }
+        };
+        settleDelay.setOnFinished(new EventHandler<>() {
+            private boolean openingSizeApplied;
+
+            @Override
+            public void handle(ActionEvent event) {
+                boolean restoreOpeningSize = !stage.isMaximized() && !stage.isFullScreen()
+                        && Math.abs(stage.getWidth() - width) <= 1 && Math.abs(stage.getHeight() - height) <= 1;
+                if (restoreOpeningSize && !openingSizeApplied) {
+                    openingSizeApplied = true;
+                    stage.setWidth(width);
+                    stage.setHeight(height);
+                    settleDelay.playFromStart();
+                    return;
+                }
+                stage.widthProperty().removeListener(boundsListener);
+                stage.heightProperty().removeListener(boundsListener);
+                stage.removeEventHandler(WindowEvent.WINDOW_HIDDEN, hiddenHandler);
+                stage.setMinWidth(Layout.CHAT_WINDOW_MIN_WIDTH);
+                stage.setMinHeight(Layout.CHAT_WINDOW_MIN_HEIGHT);
+                // leave any user resize or maximize in place
+                if (restoreOpeningSize) {
+                    stage.setWidth(width);
+                    stage.setHeight(height);
+                }
+            }
+        });
+        stage.widthProperty().addListener(boundsListener);
+        stage.heightProperty().addListener(boundsListener);
+        stage.addEventHandler(WindowEvent.WINDOW_HIDDEN, hiddenHandler);
+        settleDelay.play();
     }
 
     public static StringConverter<PaymentAccount> getPaymentAccountsComboBoxStringConverter() {
@@ -1220,6 +1326,42 @@ public class GUIUtil {
                 MaterialDesignIcon.APPROVAL : MaterialDesignIcon.ALERT_CIRCLE_OUTLINE;
     }
 
+    // scrolls the least needed to show the node, repeating after each layout pulse until the content
+    // stops resizing since newly set content and its auto sized text areas take a few pulses to settle
+    public static void scrollIntoView(ScrollPane scrollPane, Node node) {
+        Scene scene = scrollPane.getScene();
+        if (scene == null) return;
+        int[] pulses = {6};
+        double[] last = {Double.NaN, Double.NaN};
+        Runnable[] scroll = new Runnable[1];
+        scroll[0] = () -> {
+            Node content = scrollPane.getContent();
+            if (content == null || node.getScene() != scene) {
+                scene.removePostLayoutPulseListener(scroll[0]);
+                return;
+            }
+            Bounds bounds = content.sceneToLocal(node.localToScene(node.getBoundsInLocal()));
+            double contentHeight = content.getLayoutBounds().getHeight();
+            boolean settled = bounds.getMaxY() == last[0] && contentHeight == last[1];
+            last[0] = bounds.getMaxY();
+            last[1] = contentHeight;
+            if (settled || --pulses[0] == 0) scene.removePostLayoutPulseListener(scroll[0]);
+            else Platform.requestNextPulse();
+            double viewportHeight = scrollPane.getViewportBounds().getHeight();
+            double scrollable = contentHeight - viewportHeight;
+            double range = scrollPane.getVmax() - scrollPane.getVmin();
+            if (scrollable <= 0 || range <= 0) return;
+            double offset = (scrollPane.getVvalue() - scrollPane.getVmin()) / range * scrollable;
+            // the bottom edge wins when the node is taller than the viewport
+            if (bounds.getMaxY() > offset + viewportHeight) offset = bounds.getMaxY() - viewportHeight;
+            else if (bounds.getMinY() < offset) offset = Math.max(bounds.getMinY(), bounds.getMaxY() - viewportHeight);
+            else return;
+            scrollPane.setVvalue(scrollPane.getVmin() + Math.max(0, Math.min(1, offset / scrollable)) * range);
+        };
+        scene.addPostLayoutPulseListener(scroll[0]);
+        Platform.requestNextPulse();
+    }
+
     public static ScrollPane createScrollPane() {
         ScrollPane scrollPane = new ScrollPane();
         scrollPane.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
@@ -1275,7 +1417,99 @@ public class GUIUtil {
         }
     }
 
+    // TODO: workaround for JDK-8351867, remove once JavaFX is bumped to a release with the fix
+    public static void repaintOnRestore(Stage stage) {
+        stage.iconifiedProperty().addListener((observable, wasIconified, iconified) -> {
+            if (!iconified) Platform.runLater(() -> repaint(stage));
+        });
+    }
+
+    // an equal but distinct fill forces a full repaint and refreshes JavaFX's cached minimized state
+    // after restore (JDK-8351867), without changing the background color
+    private static void repaint(Window window) {
+        Scene scene = window.getScene();
+        if (!window.isShowing() || window instanceof Stage stage && stage.isIconified() || scene == null || scene.fillProperty().isBound()) return;
+        if (scene.getFill() instanceof Color fill) scene.setFill(new Color(fill.getRed(), fill.getGreen(), fill.getBlue(), fill.getOpacity()));
+        else if (scene.getFill() == null) {
+            // popup windows use a null fill; restore it before the next render pulse
+            scene.setFill(Color.TRANSPARENT);
+            scene.setFill(null);
+        }
+    }
+
+    private static void repaintAfterRenderDeviceRecovery() {
+        new AnimationTimer() {
+            private int pulses;
+
+            @Override
+            public void handle(long now) {
+                // a transparent window's first paint may only discard its disposed resource factory
+                Window.getWindows().forEach(GUIUtil::repaint);
+                if (++pulses == 2) stop();
+            }
+        }.start();
+    }
+
+    private static final long RENDER_DEVICE_LOST_NANOS = TimeUnit.SECONDS.toNanos(10);
+    private static long renderDeviceLostSince; // nanoTime of the first failed check or the last reinitialize, 0 while the device is ready, render thread only
+
+    // JavaFX resets a lost D3D device only once Windows reports it resettable, so a device left lost after a system resume
+    // never paints again; reinitialize as JavaFX does for a removed device. Needs the com.sun.prism, prism.d3d and tk.quantum opens.
+    public static void recoverLostRenderDevice() {
+        if (!Utilities.isWindows()) return;
+        try {
+            Class<?> graphicsPipeline = Class.forName("com.sun.prism.GraphicsPipeline");
+            Object pipeline = graphicsPipeline.getMethod("getPipeline").invoke(null);
+            if (pipeline == null || !pipeline.getClass().getName().equals("com.sun.prism.d3d.D3DPipeline")) return;
+            Method getDefaultResourceFactory = graphicsPipeline.getMethod("getDefaultResourceFactory");
+            Method isDeviceReady = Class.forName("com.sun.prism.ResourceFactory").getMethod("isDeviceReady");
+            Method reinitialize = pipeline.getClass().getDeclaredMethod("reinitialize");
+            reinitialize.setAccessible(true);
+            Method getRenderer = Class.forName("com.sun.javafx.tk.quantum.QuantumRenderer").getDeclaredMethod("getInstance");
+            getRenderer.setAccessible(true);
+            Executor renderer = (Executor) getRenderer.invoke(null);
+            Field renderLockField = Class.forName("com.sun.javafx.tk.quantum.ViewPainter").getDeclaredField("renderLock");
+            renderLockField.setAccessible(true);
+            ReentrantLock renderLock = (ReentrantLock) renderLockField.get(null);
+
+            Timer timer = new BackgroundTimer();
+            Runnable check = () -> {
+                renderLock.lock(); // held by the painters and by JavaFX's own reinitialize
+                try {
+                    Object factory = getDefaultResourceFactory.invoke(null);
+                    long now = System.nanoTime();
+                    if (factory != null && (boolean) isDeviceReady.invoke(factory)) {
+                        // transparent windows drop a paint on a lost device without retrying it
+                        if (renderDeviceLostSince != 0) Platform.runLater(GUIUtil::repaintAfterRenderDeviceRecovery);
+                        renderDeviceLostSince = 0;
+                    } else if (renderDeviceLostSince == 0) {
+                        renderDeviceLostSince = now;
+                    } else if (now - renderDeviceLostSince >= RENDER_DEVICE_LOST_NANOS) { // elapsed time, so queued checks cannot fire early
+                        renderDeviceLostSince = now; // lost until a check finds the device ready
+                        log.warn("Reinitializing the D3D render pipeline after its device stayed lost");
+                        reinitialize.invoke(pipeline);
+                    }
+                } catch (Exception e) {
+                    timer.stop();
+                    log.warn("Cannot check the D3D render device, a window may stay unpainted after resume", e);
+                } finally {
+                    renderLock.unlock();
+                }
+            };
+            timer.runPeriodically(java.time.Duration.ofSeconds(5), () -> {
+                try {
+                    renderer.execute(check);
+                } catch (RejectedExecutionException e) {
+                    timer.stop(); // renderer shut down
+                }
+            });
+        } catch (Exception e) {
+            log.warn("Cannot watch the D3D render device, a window may stay unpainted after resume", e);
+        }
+    }
+
     private static final String CURSOR_REFRESH = "haveno.cursorRefresh";
+    private static final String SHADOW_DISMISS = "haveno.shadowDismiss";
     private static Field mouseHandlerField, currCursorField, currCursorFrameField;
     private static boolean cursorCacheUnavailable;
 
@@ -1285,6 +1519,59 @@ public class GUIUtil {
         Window.getWindows().forEach(GUIUtil::installWindowCursorRefresh);
         Window.getWindows().addListener((ListChangeListener<Window>) change -> {
             while (change.next()) change.getAddedSubList().forEach(GUIUtil::installWindowCursorRefresh);
+        });
+    }
+
+    private static final String SCROLL_FORWARDING = "haveno.scrollForwarding";
+
+    // A trackpad scroll gesture, inertia included, stays aimed at the node first under the pointer; when a view
+    // rebuilds that node (e.g. a reused cell's graphic), forward the stranded gesture to its nearest attached ancestor.
+    public static void keepScrollGesturesAttached() {
+        Window.getWindows().forEach(GUIUtil::installWindowScrollForwarding);
+        Window.getWindows().addListener((ListChangeListener<Window>) change -> {
+            while (change.next()) change.getAddedSubList().forEach(GUIUtil::installWindowScrollForwarding);
+        });
+    }
+
+    private static void installWindowScrollForwarding(Window window) {
+        if (window.getProperties().put(SCROLL_FORWARDING, Boolean.TRUE) != null) return;
+        window.sceneProperty().addListener((obs, oldScene, scene) -> installSceneScrollForwarding(scene));
+        installSceneScrollForwarding(window.getScene());
+    }
+
+    private static void installSceneScrollForwarding(Scene scene) {
+        if (scene == null || scene.getProperties().put(SCROLL_FORWARDING, Boolean.TRUE) != null) return;
+        AtomicReference<Runnable> release = new AtomicReference<>(() -> {});
+        scene.addEventFilter(ScrollEvent.SCROLL_STARTED, event -> {
+            release.getAndSet(() -> {}).run();
+            if (!(event.getTarget() instanceof Node target)) return;
+            List<Node> ancestors = new ArrayList<>();
+            for (Node node = target.getParent(); node != null; node = node.getParent()) ancestors.add(node);
+            EventHandler<ScrollEvent> forward = e -> {
+                if (target.getScene() != null) return;
+                ancestors.stream().filter(node -> node.getScene() != null).findFirst().ifPresent(node -> {
+                    e.consume();
+                    node.fireEvent(e.copyFor(node, node));
+                });
+            };
+            target.addEventFilter(ScrollEvent.ANY, forward);
+            release.set(() -> target.removeEventFilter(ScrollEvent.ANY, forward)); // also holds the target, which the scene references weakly
+        });
+    }
+
+    // A popup window covers its drop shadow, so a press on the shadow reaches the menu's own scene
+    // instead of auto-hiding it; dismiss any context menu on presses outside its card.
+    public static void dismissContextMenusOnShadowPress() {
+        Window.getWindows().addListener((ListChangeListener<Window>) change -> {
+            while (change.next()) change.getAddedSubList().forEach(GUIUtil::installShadowDismiss);
+        });
+    }
+
+    private static void installShadowDismiss(Window window) {
+        if (!(window instanceof ContextMenu menu) || menu.getProperties().put(SHADOW_DISMISS, Boolean.TRUE) != null) return;
+        menu.getScene().addEventFilter(MouseEvent.MOUSE_PRESSED, event -> {
+            Parent card = menu.getScene().getRoot();
+            if (!card.getLayoutBounds().contains(card.sceneToLocal(event.getSceneX(), event.getSceneY()))) menu.hide();
         });
     }
 
@@ -1347,23 +1634,39 @@ public class GUIUtil {
     }
 
     public static void applyTableStyle(TableView<?> tableView, boolean applyRoundedArc) {
-        if (applyRoundedArc) applyRoundedArc(tableView);
+        if (applyRoundedArc) applyRoundedTable(tableView);
         applyEdgeColumnStyleClasses(tableView);
+    }
+
+    // rounds the table without clipping it, so css can draw a shadow around it: css rounds the header and a clip
+    // on the rows rounds the bottom corners
+    private static void applyRoundedTable(TableView<?> tableView) {
+        tableView.getStyleClass().add("rounded-table");
+        InvalidationListener skinListener = obs -> {
+            if (tableView.lookup(".virtual-flow") instanceof Region flow) applyRoundedBottomArc(flow);
+        };
+        tableView.skinProperty().addListener(skinListener);
+        skinListener.invalidated(null);
     }
 
     // scrolls a constrained-resize table horizontally in its wrapping scroll pane on narrow windows: the table's min
     // width follows the sum of visible column min widths, so the pane pans header and rows together instead of clipping
     public static <T> void applyTableHorizontalScroll(ScrollPane scrollPane, TableView<T> tableView) {
+        AtomicReference<ScrollBar> verticalBar = new AtomicReference<>();
         InvalidationListener updater = obs -> {
+            ScrollBar bar = verticalBar.get();
+            double scrollbarWidth = bar != null && bar.isVisible() ? bar.getWidth() : 0;
+            double oldMinWidth = tableView.getMinWidth();
             tableView.setMinWidth(
                     tableView.getItems() == null || tableView.getItems().isEmpty() ? 0 :
                             tableView.getColumns().stream()
                                     .filter(TableColumn::isVisible)
                                     .mapToDouble(TableColumn::getMinWidth)
-                                    .sum());
-            // a min width grown past the table's width does not reliably reach the pane skin,
-            // leaving trailing columns clipped without a bar; force a pane layout pass
-            if (tableView.getMinWidth() > tableView.getWidth()) UserThread.execute(() -> {
+                                    .sum() + scrollbarWidth + tableView.snappedLeftInset() + tableView.snappedRightInset());
+            // min width changes during the table's layout do not reliably reach the pane skin;
+            // force a pane layout pass when columns or the vertical scrollbar change the required width
+            if (tableView.getMinWidth() != oldMinWidth) UserThread.execute(() -> {
+                if (tableView.getParent() != null) tableView.getParent().requestLayout();
                 scrollPane.requestLayout();
                 scrollPane.layout();
             });
@@ -1372,6 +1675,7 @@ public class GUIUtil {
             column.visibleProperty().addListener(updater);
             column.minWidthProperty().addListener(updater);
         }
+        tableView.insetsProperty().addListener(updater);
 
         // follow rows across items list swaps; change listeners cannot be used here because they
         // are suppressed when an empty items list is replaced by another empty list
@@ -1424,17 +1728,53 @@ public class GUIUtil {
         scrollPane.hvalueProperty().addListener(vbarPinner);
         scrollPane.viewportBoundsProperty().addListener(vbarPinner);
         tableView.widthProperty().addListener(vbarPinner);
+
+        // reserve the vertical bar's lane even at the table's min width, and follow skin replacements
+        InvalidationListener skinListener = obs -> {
+            ScrollBar oldBar = verticalBar.getAndSet(null);
+            if (oldBar != null) {
+                oldBar.visibleProperty().removeListener(updater);
+                oldBar.widthProperty().removeListener(updater);
+            }
+            for (Node node : tableView.lookupAll(".scroll-bar")) {
+                if (node instanceof ScrollBar bar && bar.getOrientation() == Orientation.VERTICAL) {
+                    verticalBar.set(bar);
+                    bar.visibleProperty().addListener(updater);
+                    bar.widthProperty().addListener(updater);
+                    break;
+                }
+            }
+            updater.invalidated(null);
+            vbarPinner.invalidated(null);
+        };
+        tableView.skinProperty().addListener(skinListener);
+        skinListener.invalidated(null);
+
+        // round the viewport, which is the card the table sits in, so a table panned sideways keeps its corners
+        InvalidationListener viewportRounder = obs -> {
+            if (scrollPane.lookup(".viewport") instanceof Region viewport) applyRoundedArc(viewport);
+        };
+        scrollPane.skinProperty().addListener(viewportRounder);
+        viewportRounder.invalidated(null);
     }
 
-    private static void applyRoundedArc(TableView<?> tableView) {
+    public static void applyRoundedArc(Region region) {
+        applyRoundedArc(region, 0);
+    }
+
+    // rounds only the bottom corners by extending the clip above the region's top edge
+    public static void applyRoundedBottomArc(Region region) {
+        applyRoundedArc(region, Layout.ROUNDED_ARC);
+    }
+
+    private static void applyRoundedArc(Region region, double topOverhang) {
         Rectangle clip = new Rectangle();
         clip.setArcWidth(Layout.ROUNDED_ARC);
         clip.setArcHeight(Layout.ROUNDED_ARC);
-        tableView.setClip(clip);
-        tableView.layoutBoundsProperty().addListener((obs, oldVal, newVal) -> {
-            clip.setWidth(newVal.getWidth());
-            clip.setHeight(newVal.getHeight());
-        });
+        clip.setY(-topOverhang);
+        clip.widthProperty().bind(region.widthProperty());
+        clip.heightProperty().bind(region.heightProperty().add(topOverhang));
+        region.setClip(clip);
     }
 
     // side indentation carried by the edge columns' css padding (.first-column/.last-column)
@@ -1486,6 +1826,11 @@ public class GUIUtil {
         else if (!apply && applied) column.getStyleClass().remove(styleClass);
     }
 
+    public static void setFixedColumnWidth(TableColumn<?, ?> column, double width) {
+        column.getProperties().put(EDGE_COLUMN_BASE_WIDTH, width);
+        updateEdgeColumnWidth(column);
+    }
+
     // fixed-width edge columns widen by the css padding so their content area is unchanged
     private static void updateEdgeColumnWidth(TableColumn<?, ?> column) {
         int pads = (column.getStyleClass().contains("first-column") ? 1 : 0) +
@@ -1521,6 +1866,8 @@ public class GUIUtil {
             try {
                 for (CryptoCurrency currency : CurrencyUtil.getAllSortedCryptoCurrencies()) {
                     getCurrencyImage(currency.getCode(), currencyIconBoxPx(CURRENCY_GRAPHIC_ROW_SIZE, scale), currencyIconMarginPx(scale));
+                    getCurrencyImage(currency.getCode(), currencyIconBoxPx(CURRENCY_GRAPHIC_FIELD_SIZE, scale), currencyIconMarginPx(scale));
+                    getCurrencyImage(currency.getCode(), currencyIconBoxPx(CURRENCY_GRAPHIC_PILL_SIZE, scale), currencyIconMarginPx(scale));
                     getCurrencyImage(currency.getCode(), Math.ceil(CURRENCY_LOGO_DEFAULT_SIZE * scale));
                 }
             } catch (Exception e) {
@@ -1674,6 +2021,8 @@ public class GUIUtil {
     }
 
     public static final double CURRENCY_GRAPHIC_ROW_SIZE = 25; // currency logo size (px) in list rows; adjust to resize
+    private static final double CURRENCY_GRAPHIC_FIELD_SIZE = 20; // currency logo size (px) in a collapsed field, within its content height
+    private static final double CURRENCY_GRAPHIC_PILL_SIZE = 18; // the same in a filter pill, which is shorter than a field
     private static final double CURRENCY_LABEL_SMALL_WIDTH = 45; // .currency-label-small -fx-pref-width
     private static final double CURRENCY_ICON_MARGIN = 1; // transparent margin (logical px) bled just outside list logos
 
@@ -1681,6 +2030,30 @@ public class GUIUtil {
         if (currencyCode == null) return null;
         if (CurrencyUtil.isFiatCurrency(currencyCode)) return getFiatCurrencyBadge(currencyCode, size);
         return getCurrencyIcon(currencyCode, size);
+    }
+
+    // the show all entries: every trade currency, or every currency of one asset class
+    public static boolean isShowAllFlag(String code) {
+        return SHOW_ALL_FLAG.equals(code) || SHOW_FIAT_FLAG.equals(code) || SHOW_CRYPTO_FLAG.equals(code);
+    }
+
+    // logo for the currency a collapsed field shows; none for the show all and edit list entries
+    public static Node getCurrencyFieldGraphic(TradeCurrency currency) {
+        return getCurrencyFieldGraphic(currency, CURRENCY_GRAPHIC_FIELD_SIZE);
+    }
+
+    public static Node getCurrencyPillGraphic(TradeCurrency currency) {
+        return getCurrencyFieldGraphic(currency, CURRENCY_GRAPHIC_PILL_SIZE);
+    }
+
+    public static Node getCurrencyPillGraphic(CurrencyListItem item) {
+        return getCurrencyPillGraphic(item.tradeCurrency);
+    }
+
+    private static Node getCurrencyFieldGraphic(TradeCurrency currency, double size) {
+        String code = currency.getCode();
+        if (isShowAllFlag(code) || code.equals(EDIT_FLAG)) return null;
+        return getCurrencyGraphic(code, size);
     }
 
     private static Node getFiatCurrencyBadge(String currencyCode, double size) {
@@ -1745,10 +2118,6 @@ public class GUIUtil {
         return (int) Math.ceil(CURRENCY_ICON_MARGIN * scale);
     }
 
-    public static StackPane getCurrencyIconWithBorder(String currencyCode) {
-        return getCurrencyIconWithBorder(currencyCode, 25, 1);
-    }
-
     public static StackPane getCurrencyIconWithBorder(String currencyCode, double size, double borderWidth) {
         if (currencyCode == null) return null;
 
@@ -1774,6 +2143,13 @@ public class GUIUtil {
         return circleWrapper;
     }
 
+    // single color Monero mark for colored buttons
+    public static Region getMoneroMark() {
+        Region mark = new Region();
+        mark.getStyleClass().add("monero-mark");
+        return mark;
+    }
+
     private static String getImageId(String currencyCode) {
         if (currencyCode == null) return null;
         if (CurrencyUtil.isCryptoCurrency(currencyCode)) return "image-" + currencyCode.toLowerCase() + "-logo";
@@ -1781,22 +2157,35 @@ public class GUIUtil {
         return null;
     }
 
+    private static final PseudoClass CAPPED = PseudoClass.getPseudoClass("capped");
+
     public static void adjustHeightAutomatically(TextArea textArea) {
         adjustHeightAutomatically(textArea, null);
     }
 
     public static void adjustHeightAutomatically(TextArea textArea, Double maxHeight) {
+        adjustHeightAutomatically(textArea, maxHeight, true);
+    }
+
+    public static void adjustHeightAutomatically(TextArea textArea, Double maxHeight, boolean loadSceneStyles) {
+        adjustHeightAutomatically(textArea, maxHeight, loadSceneStyles, null);
+    }
+
+    public static void adjustHeightAutomatically(TextArea textArea, Double maxHeight, boolean loadSceneStyles, Double extraHeight) {
+        if (maxHeight != null) textArea.prefHeightProperty().addListener((o, oldHeight, newHeight) ->
+                textArea.pseudoClassStateChanged(CAPPED, newHeight.doubleValue() >= maxHeight));
         textArea.sceneProperty().addListener((o, oldScene, newScene) -> {
             if (newScene != null) {
                 // avoid javafx css warning
-                CssTheme.loadSceneStyles(newScene, CssTheme.getCurrentTheme(), false);
+                if (loadSceneStyles) CssTheme.loadSceneStyles(newScene, CssTheme.getCurrentTheme(), false);
                 textArea.applyCss();
                 var text = textArea.lookup(".text");
 
                 textArea.prefHeightProperty().bind(Bindings.createDoubleBinding(() -> {
                     Insets padding = textArea.getInsets();
                     double topBottomPadding = padding.getTop() + padding.getBottom();
-                    double prefHeight = textArea.getFont().getSize() + text.getBoundsInLocal().getHeight() + topBottomPadding;
+                    double prefHeight = (extraHeight == null ? textArea.getFont().getSize() : extraHeight) +
+                            text.getBoundsInLocal().getHeight() + topBottomPadding;
                     return maxHeight == null ? prefHeight : Math.min(prefHeight, maxHeight);
                 }, text.boundsInLocalProperty()));
 
@@ -1805,6 +2194,30 @@ public class GUIUtil {
                 });
             }
         });
+    }
+
+    public static void fitRows(TextArea textArea, int rows) {
+        fitRows(textArea, rows, rows);
+    }
+
+    // size a text area to its wrapped lines, between minRows and maxRows; the skin sizes its rows with the font it has before css applies
+    public static void fitRows(TextArea textArea, int minRows, int maxRows) {
+        textArea.setMinHeight(Region.USE_PREF_SIZE); // the skin's minimum reserves a row at the pre css font plus a horizontal bar
+        textArea.prefHeightProperty().bind(Bindings.createDoubleBinding(() -> {
+            Region content = (Region) textArea.lookup(".content");
+            Text line = content == null ? null : (Text) content.lookup(".text");
+            if (line == null) return Region.USE_COMPUTED_SIZE;
+            Text probe = new Text("X");
+            probe.setFont(line.getFont());
+            probe.setBoundsType(line.getBoundsType());
+            double lineHeight = probe.getLayoutBounds().getHeight();
+            probe.setText(textArea.getText());
+            probe.setWrappingWidth(textArea.isWrapText() ? Math.max(0, textArea.getWidth() - textArea.snappedLeftInset() - textArea.snappedRightInset()
+                    - content.snappedLeftInset() - content.snappedRightInset()) : 0); // the width without a scrollbar, which only shows past maxRows
+            int rows = Math.max(minRows, Math.min(maxRows, (int) Math.round(probe.getLayoutBounds().getHeight() / lineHeight)));
+            return rows * lineHeight + textArea.snappedTopInset() + textArea.snappedBottomInset()
+                    + content.snappedTopInset() + content.snappedBottomInset();
+        }, textArea.fontProperty(), textArea.insetsProperty(), textArea.skinProperty(), textArea.textProperty(), textArea.widthProperty()));
     }
 
     public static Label getLockLabel() {
@@ -1849,6 +2262,42 @@ public class GUIUtil {
         return copyIcon;
     }
 
+    public static void configureCopyIcon(Labeled control, Supplier<String> contents) {
+        control.setGraphic(getCopyIcon());
+        Tooltip hover = new Tooltip(Res.get("shared.copyToClipboard"));
+        Tooltip feedback = new Tooltip(Res.get("shared.copiedToClipboard"));
+        control.setTooltip(hover);
+        PauseTransition timeout = new PauseTransition(Duration.seconds(1));
+        Runnable reset = () -> {
+            timeout.stop();
+            feedback.hide();
+            control.setTooltip(hover);
+        };
+        timeout.setOnFinished(event -> reset.run());
+        control.sceneProperty().addListener((observable, oldScene, newScene) -> reset.run());
+        Runnable copy = () -> {
+            String text = contents.get();
+            if (text == null || text.isEmpty()) return;
+            Utilities.copyToClipboard(text);
+            // anchor feedback to the glyph even when the copy label stretches to fit a field
+            Node graphic = control.getGraphic();
+            Bounds bounds = graphic.localToScreen(graphic.getBoundsInLocal());
+            if (bounds != null) {
+                control.setTooltip(null);
+                hover.hide();
+                feedback.show(control, bounds.getCenterX() + Layout.PADDING, bounds.getCenterY() + Layout.PADDING);
+                timeout.playFromStart();
+            }
+        };
+        if (control instanceof ButtonBase button) {
+            button.setAccessibleText(Res.get("shared.copyToClipboard"));
+            button.setOnAction(event -> copy.run());
+        } else {
+            control.setOnMouseClicked(event -> copy.run());
+            Accessibility.asButton(control, Res.get("shared.copyToClipboard"));
+        }
+    }
+
     public static Tuple2<StackPane, ImageView> getSmallXmrQrCodePane() {
         return getXmrQrCodePane(150, disablePaymentUriLabel ? 32 : 28, 2);
     }
@@ -1857,6 +2306,10 @@ public class GUIUtil {
 
     public static Tuple2<StackPane, ImageView> getBigXmrQrCodePane() {
         return getBigXmrQrCodePane(BIG_QR_CODE_SIZE);
+    }
+
+    public static Tuple2<StackPane, ImageView> getBigQrCodePane() {
+        return getQrCodePane(BIG_QR_CODE_SIZE, null);
     }
 
     public static Tuple2<StackPane, ImageView> getBigXmrQrCodePane(int qrCodeSize) {
@@ -1929,14 +2382,17 @@ public class GUIUtil {
     }
 
     private static Tuple2<StackPane, ImageView> getXmrQrCodePane(int qrCodeSize, int logoSize, int logoBorderWidth) {
+        Tuple2<StackPane, ImageView> qrCodeTuple = getQrCodePane(qrCodeSize, GUIUtil.getCurrencyIconWithBorder(Res.getBaseCurrencyCode(), logoSize, logoBorderWidth));
+        qrCodeTuple.first.setCursor(Cursor.HAND);
+        return qrCodeTuple;
+    }
+
+    private static Tuple2<StackPane, ImageView> getQrCodePane(int qrCodeSize, @Nullable Node logo) {
         ImageView qrCodeImageView = new ImageView();
         qrCodeImageView.setFitHeight(qrCodeSize);
         qrCodeImageView.setFitWidth(qrCodeSize);
-        qrCodeImageView.getStyleClass().add("qr-code");
 
-        StackPane xmrLogo = GUIUtil.getCurrencyIconWithBorder(Res.getBaseCurrencyCode(), logoSize, logoBorderWidth);
-        StackPane qrCodePane = new StackPane(qrCodeImageView, xmrLogo);
-        qrCodePane.setCursor(Cursor.HAND);
+        StackPane qrCodePane = logo == null ? new StackPane(qrCodeImageView) : new StackPane(qrCodeImageView, logo);
         qrCodePane.setMaxSize(Region.USE_PREF_SIZE, Region.USE_PREF_SIZE);
 
         // round the corners, with the shadow on a wrapper so the clip does not cut it off

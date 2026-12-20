@@ -27,7 +27,7 @@ On all platforms, install Java JDK 21:
 
 ```
 curl -s "https://get.sdkman.io" | bash
-sdk install java 21.0.9.fx-librca
+sdk install java 21.0.13.1+5-librca
 ```
 
 Restart the terminal for the changes to take effect.
@@ -44,6 +44,8 @@ nix-shell
 
 *Using Nix, there is no need to install Java dependencies, because they are managed by the shell.nix file. Build and run haveno in nix-shell terminal.*
 
+On NixOS, enter `nix-shell` interactively and run commands inside it; `--run` and `--command` are ignored by the FHS environment. If Gradle was already running outside the shell, run `./gradlew --stop` inside the shell before building.
+
 ## Build Haveno
 
 If it's the first time you are building Haveno, run the following commands to download the repository, the needed dependencies, and build the latest release. If using a third party network, replace the repository URL with theirs:
@@ -51,7 +53,7 @@ If it's the first time you are building Haveno, run the following commands to do
 ```
 git clone https://github.com/haveno-dex/haveno.git
 cd haveno
-git checkout v1.8.0
+git checkout v1.14.0
 make
 ```
 
@@ -62,7 +64,7 @@ Run `make help` for all build targets (daemon JAR, desktop JAR, packaging, etc.)
 If you are updating from a previous version, run from the root of the repository:
 
 ```
-git checkout v1.8.0
+git checkout v1.14.0
 git pull
 make clean && make
 ```
@@ -90,7 +92,7 @@ If you want to try Haveno in a live setup, launch a Haveno instance that will co
 Steps:
 
 1. Run `make user1-desktop-stagenet` to start the application.
-2. Click on the "Funds" tab in the top menu and copy the generated XMR address.
+2. Click on the "Wallet" tab in the top menu and copy the generated XMR address.
 3. Go to the [stagenet faucet](https://stagenet-faucet.xmr-tw.org) and paste the address above in the "Get XMR" field. Submit and see the stagenet coins being sent to your Haveno instance.
 4. While you wait the 10 confirmations (20 minutes) needed for your funds to be spendable, create a fiat account by clicking on "Account" in the top menu, select the "National currency accounts" tab, then add a new account. For simplicity, we suggest to test using a Revolut account with a random ID.
 5. Now pick up an existing offer or open a new one. Fund your trade and wait 10 blocks for your deposit to be unlocked.
@@ -101,13 +103,12 @@ Steps:
 
 If you are a developer who wants to test Haveno in a more controlled way, follow the next steps to build a local test environment.
 
-#### Run a local XMR testnet
+#### Run a local XMR regtest network
 
-1. In a new terminal window run `make monerod1-local`
-1. In a new terminal window run `make monerod2-local`
-3. Now mine the first 150 blocks to a random address before using, so wallets only use the latest output type. Run in one of the terminal windows opened above:
+1. In a new terminal window run `make monerod1-local`.
+2. In a new terminal window run `make monerod2-local`.
 
-`start_mining 9tsUiG9bwcU7oTbAdBwBk2PzxFtysge5qcEsHEpetmEKgerHQa1fDqH7a4FiquZmms7yM22jdifVAD7jAb2e63GSJMuhY75 1`
+The local network is a standard Monero regtest network. The latest protocol is active from height 1, and wallets use mainnet address encoding. Each node keeps its chain under `.localnet/xmr_local/node*/fake` across restarts.
 
 #### Deploy
 
@@ -129,9 +130,9 @@ If this is the first time launching the arbitrator desktop application, register
 
 When running user1 and user2, you'll see a Monero address prompted in the terminal. Send test XMR to the addresses of both user1 and user2 to be able to initiate a trade.
 
-You can fund the two wallets by mining some test XMR coins to those addresses. To do so, open a terminal where you ran monerod and run: `start_mining ADDRESS 1`.
+You can fund the two wallets by mining some test XMR coins to those addresses. To do so, open a new terminal window and run: `make miner-local ADDRESS=<address>`.
 
-monerod will start mining local testnet coins on your device using one thread. Replace `ADDRESS` with the address of user1 first, and then user2's. Run `stop_mining` to stop mining.
+This mines local regtest blocks at random intervals averaging one second, like mined blocks, until stopped with `ctrl+c`. Replace `<address>` with the address of user1 first, and then user2's. Coinbase rewards become spendable after 60 blocks.
 
 #### Start testing
 

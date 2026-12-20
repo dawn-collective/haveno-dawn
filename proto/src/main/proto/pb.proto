@@ -66,6 +66,8 @@ message NetworkEnvelope {
         MediatedPayoutTxPublishedMessage mediated_payout_tx_published_message = 38;
 
         FileTransferPart file_transfer_part = 39 [deprecated = true]; // handling removed; kept to reserve the wire format
+
+        CancelTradeMessage cancel_trade_message = 40;
     }
 }
 
@@ -252,6 +254,7 @@ message InitTradeRequest {
     string reserve_tx_key = 19;
     string payout_address = 20;
     string challenge = 21;
+    bytes account_age_witness_hash = 22;
 }
 
 message InitMultisigRequest {
@@ -341,6 +344,15 @@ message PaymentReceivedMessage {
     string payout_tx_id = 12;
     // Signer chain proving the seller is a valid signer; excluded from the seller signature, validated on receipt.
     repeated SignedWitness signer_chain = 13;
+}
+
+message CancelTradeMessage {
+    string trade_id = 1;
+    NodeAddress sender_node_address = 2;
+    string uid = 3;
+    bool declined = 4;
+    string payout_tx_hex = 5;
+    string updated_multisig_hex = 6;
 }
 
 message MediatedPayoutTxPublishedMessage {
@@ -838,6 +850,7 @@ enum AvailabilityResult {
     MAKER_DENIED_API_USER = 12;
     PRICE_CHECK_FAILED = 13;
     MAKER_DENIED_TAKER = 14;
+    UNSIGNED_TAKER_ACCOUNT = 15;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////
@@ -1527,13 +1540,16 @@ message TradableList {
 }
 
 // A single entry in the append-only ClosedTrades log. An "upsert" adds or replaces the tradable
-// with the matching id; a "delete_id" tombstones (removes) the tradable with that id. Replaying the
-// log in order, latest-wins per id, reconstructs the equivalent of a TradableList.
+// with the matching trade uid or offer id. A "delete_key" removes "trade:<uid>" or "offer:<id>";
+// legacy "delete_id" entries remove all tradables with that offer id.
 message TradableLogEntry {
     oneof entry {
         Tradable upsert = 1;
         string delete_id = 2;
+        string delete_key = 4;
     }
+    // Local persistence identity, retained when a failed mutation is retried.
+    string mutation_id = 3;
 }
 
 message Offer {
@@ -1716,6 +1732,12 @@ message Trade {
     bool is_completed = 28;
     string challenge = 29;
     int64 payout_height = 30;
+    int64 completed_revision = 31;
+    int64 trade_statistics_publish_time = 32;
+    bool trade_statistics_published = 33;
+    int64 payment_sent_date = 34;
+    int64 payment_received_date = 35;
+    bool taker_sign_age_verified = 36;
 }
 
 message BuyerAsMakerTrade {
@@ -1761,9 +1783,16 @@ message ProcessModel {
     bool import_multisig_hex_scheduled = 20;
     bool payment_sent_payout_tx_stale = 21;
     bool error_on_payment_received_msg = 22 [deprecated = true]; // used during debugging across clients (can be repurposed)
+    repeated string processed_cancel_message_uids = 23;
 }
 
 message TradePeer {
+    enum CancelState {
+        UNDEFINED = 0;
+        REQUESTED = 1;
+        DECLINED = 2;
+    }
+
     NodeAddress node_address = 1;
     PubKeyRing pub_key_ring = 2;
     string account_id = 3;
@@ -1807,6 +1836,9 @@ message TradePeer {
     string payment_received_message_state = 45;
     string dispute_opened_message_state = 47;
     string dispute_closed_message_state = 48;
+    CancelState cancel_state = 49;
+    string cancel_payout_tx_hex = 50;
+    CancelTradeMessage cancel_trade_message = 51;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////
@@ -1953,8 +1985,10 @@ message PreferencesPayload {
     string buy_screen_other_payment_method_id = 76;
     string sell_screen_other_payment_method_id = 77;
     bool deposit_addresses_expanded = 78;
-    bool tac_accepted_v190 = 79;
+    int32 tac_accepted_version = 79;
     bool use_native_xmr_wallet = 80;
+    int32 repeat_notification_sound_seconds = 81;
+    bool auto_complete_trades = 82;
 }
 
 message AutoConfirmSettings {
@@ -2130,7 +2164,7 @@ message PaymentAccountForm {
         MONESE = 53;
         MONEY_BEAM = 54;
         PERFECT_MONEY = 55;
-        POPMONEY = 56;
+        reserved 56; // was POPMONEY
         RTGS = 57;
         VERSE = 58;
         SAME_BANK = 59;
@@ -2243,6 +2277,8 @@ message PaymentAccountFormField {
     repeated Country supported_countries = 9;
     repeated Country supported_sepa_euro_countries = 10;
     repeated Country supported_sepa_non_euro_countries = 11;
-    repeated string required_for_countries = 12;
+    repeated string required_for_countries = 12; // required when the country is one of these codes
     repeated string supported_values = 13; // valid options for a SELECT_ONE/SELECT_MULTIPLE field whose values are plain strings
+    optional bool required = 14; // required regardless of country or other fields
+    repeated FieldId required_if_any_field_has_value = 15; // required when any of these fields has a value
 }

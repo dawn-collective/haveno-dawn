@@ -19,7 +19,6 @@ package haveno.desktop.main.settings.preferences;
 
 import com.google.inject.Inject;
 import com.google.inject.name.Named;
-import de.jensd.fx.glyphs.fontawesome.FontAwesomeIcon;
 import haveno.common.UserThread;
 import haveno.common.app.DevEnv;
 import haveno.common.config.Config;
@@ -45,6 +44,7 @@ import haveno.core.user.Preferences;
 import haveno.core.user.User;
 import haveno.core.util.FormattingUtils;
 import haveno.core.util.ParsingUtils;
+import haveno.core.util.validation.InputValidator.ValidationResult;
 import haveno.core.util.validation.IntegerValidator;
 import haveno.core.util.validation.RegexValidator;
 import haveno.core.util.validation.RegexValidatorFactory;
@@ -53,9 +53,7 @@ import haveno.desktop.common.view.ActivatableViewAndModel;
 import haveno.desktop.common.view.FxmlView;
 import haveno.desktop.components.AutoTooltipButton;
 import haveno.desktop.components.AutoTooltipLabel;
-import haveno.desktop.components.AutoTooltipSlideToggleButton;
 import haveno.desktop.components.AutocompleteComboBox;
-import haveno.desktop.components.InfoAutoTooltipLabel;
 import haveno.desktop.components.InputTextField;
 import haveno.desktop.components.PasswordTextField;
 import haveno.desktop.components.TitledGroupBg;
@@ -66,6 +64,7 @@ import static haveno.desktop.util.FormBuilder.addButton;
 import static haveno.desktop.util.FormBuilder.addComboBox;
 import static haveno.desktop.util.FormBuilder.addInputTextField;
 import static haveno.desktop.util.FormBuilder.addSlideToggleButton;
+import static haveno.desktop.util.FormBuilder.addSlideToggleButtonWithInfo;
 import static haveno.desktop.util.FormBuilder.addTextFieldWithEditButton;
 import static haveno.desktop.util.FormBuilder.addTitledGroupBg;
 import static haveno.desktop.util.FormBuilder.addTopLabelListView;
@@ -74,8 +73,10 @@ import haveno.desktop.util.GUIUtil;
 import haveno.desktop.util.ImageUtil;
 import haveno.desktop.util.Layout;
 import java.io.File;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -83,6 +84,7 @@ import java.util.stream.Collectors;
 import javafx.beans.value.ChangeListener;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
+import javafx.collections.transformation.SortedList;
 import javafx.geometry.HPos;
 import javafx.geometry.Insets;
 import javafx.geometry.Orientation;
@@ -90,15 +92,12 @@ import javafx.geometry.Pos;
 import javafx.geometry.VPos;
 import javafx.scene.control.Button;
 import javafx.scene.control.ComboBox;
-import javafx.scene.control.ContentDisplay;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListCell;
 import javafx.scene.control.ListView;
 import javafx.scene.control.Separator;
 import javafx.scene.control.TextField;
 import javafx.scene.control.ToggleButton;
-import javafx.scene.image.ImageView;
-import javafx.scene.layout.AnchorPane;
 import javafx.scene.layout.ColumnConstraints;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
@@ -110,14 +109,19 @@ import org.apache.commons.lang3.StringUtils;
 
 @FxmlView
 public class PreferencesView extends ActivatableViewAndModel<GridPane, PreferencesViewModel> {
+    // fiat, then crypto, then precious metals, each group by name
+    private static final Comparator<TradeCurrency> PREFERRED_CURRENCY_ORDER = Comparator.comparingInt((TradeCurrency currency) ->
+            CurrencyUtil.isFiatCurrency(currency.getCode()) ? 0 : CurrencyUtil.isCryptoCurrency(currency.getCode()) ? 1 : 2)
+            .thenComparing(Comparator.naturalOrder());
     private final User user;
     private TextField xmrExplorerTextField;
     private ComboBox<String> userLanguageComboBox;
     private ComboBox<Country> userCountryComboBox;
+    private ComboBox<Integer> repeatNotificationSoundComboBox;
     private AutocompleteComboBox<TradeCurrency> preferredTradeCurrencyComboBox;
 
-    private ToggleButton showOwnOffersInOfferBook, useAnimations, useDarkMode, sortMarketCurrenciesNumerically,
-            avoidStandbyMode, useSoundForNotifications, useNativeXmrWallet, useCustomFee, autoConfirmXmrToggle, hideNonAccountPaymentMethodsToggle, denyApiTakerToggle,
+    private ToggleButton showOwnOffersInOfferBook, useAnimations, useDarkMode, useSoftwareRendering, sortMarketCurrenciesNumerically,
+            avoidStandbyMode, autoCompleteTrades, useSoundForNotifications, useNativeXmrWallet, useCustomFee, autoConfirmXmrToggle, hideNonAccountPaymentMethodsToggle, denyApiTakerToggle,
             notifyOnPreReleaseToggle;
     private int gridRow = 0;
     private int displayCurrenciesGridRowIndex = 0;
@@ -233,6 +237,12 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
         deactivateAutoConfirmPreferences();
     }
 
+    public void onNavigationAway() {
+        if (deviationInputTextField.isFocused())
+            applyPriceDeviation();
+        resetPriceDeviation();
+    }
+
     ///////////////////////////////////////////////////////////////////////////////////////////
     // Initialize
     ///////////////////////////////////////////////////////////////////////////////////////////
@@ -247,7 +257,7 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
         GridPane.setValignment(optionsGridPane, VPos.TOP);
         root.add(optionsGridPane, 0, 0);
 
-        int titledGroupBgRowSpan = displayStandbyModeFeature ? 9 : 8;
+        int titledGroupBgRowSpan = displayStandbyModeFeature ? 11 : 10;
         TitledGroupBg titledGroupBg = addTitledGroupBg(optionsGridPane, gridRow, titledGroupBgRowSpan, Res.get("setting.preferences.general"));
         GridPane.setColumnSpan(titledGroupBg, 1);
 
@@ -266,23 +276,13 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
         deviationInputTextField = addInputTextField(optionsGridPane, ++gridRow,
                 Res.get("setting.preferences.deviation"));
         deviationListener = (observable, oldValue, newValue) -> {
-            try {
-                double value = ParsingUtils.parsePercentStringToDouble(newValue);
-                final double maxDeviation = 0.5;
-                if (value <= maxDeviation) {
-                    preferences.setMaxPriceDistanceInPercent(value);
-                } else {
-                    new Popup().warning(Res.get("setting.preferences.deviationToLarge", maxDeviation * 100)).show();
-                    UserThread.runAfter(() -> deviationInputTextField.setText(FormattingUtils.formatToPercentWithSymbol(preferences.getMaxPriceDistanceInPercent())), 100, TimeUnit.MILLISECONDS);
-                }
-            } catch (NumberFormatException t) {
-                log.error("Exception at parseDouble deviation: " + t.toString());
-                UserThread.runAfter(() -> deviationInputTextField.setText(FormattingUtils.formatToPercentWithSymbol(preferences.getMaxPriceDistanceInPercent())), 100, TimeUnit.MILLISECONDS);
+            if (!deviationInputTextField.validationResultProperty().get().isValid) {
+                deviationInputTextField.validationResultProperty().set(new ValidationResult(true));
             }
         };
-        deviationFocusedListener = (observable1, oldValue1, newValue1) -> {
-            if (oldValue1 && !newValue1)
-                UserThread.runAfter(() -> deviationInputTextField.setText(FormattingUtils.formatToPercentWithSymbol(preferences.getMaxPriceDistanceInPercent())), 100, TimeUnit.MILLISECONDS);
+        deviationFocusedListener = (observable, oldValue, newValue) -> {
+            if (oldValue && !newValue)
+                applyPriceDeviation();
         };
 
         // ignoreTraders
@@ -316,20 +316,71 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
         if (displayStandbyModeFeature) {
             // AvoidStandbyModeService feature works only on OSX & Windows
             avoidStandbyMode = addSlideToggleButton(optionsGridPane, ++gridRow,
-                    Res.get("setting.preferences.avoidStandbyMode"), 8); // top margins compensate the toggle skin's ripple overflow
+                    Res.get("setting.preferences.avoidStandbyMode"), 8);
         }
+
+        autoCompleteTrades = addSlideToggleButtonWithInfo(optionsGridPane, ++gridRow,
+                Res.get("setting.preferences.autoCompleteTrades"), Res.get("setting.preferences.autoCompleteTrades.info"));
+
+        useNativeXmrWallet = addSlideToggleButtonWithInfo(optionsGridPane, ++gridRow,
+                Res.get("setting.preferences.useNativeXmrWallet"), Res.get("setting.preferences.useNativeXmrWallet.info"));
 
         useSoundForNotifications = addSlideToggleButton(optionsGridPane, ++gridRow,
                 Res.get("setting.preferences.useSoundForNotifications"));
 
-        useNativeXmrWallet = new AutoTooltipSlideToggleButton();
-        useNativeXmrWallet.setText(Res.get("setting.preferences.useNativeXmrWallet"));
-        InfoAutoTooltipLabel useNativeXmrWalletInfo = new InfoAutoTooltipLabel("", FontAwesomeIcon.INFO_CIRCLE, ContentDisplay.RIGHT,
-                Res.get("setting.preferences.useNativeXmrWallet.info"), 420);
-        HBox useNativeXmrWalletBox = new HBox(6, useNativeXmrWallet, useNativeXmrWalletInfo);
-        useNativeXmrWalletBox.setAlignment(Pos.CENTER_LEFT);
-        GridPane.setRowIndex(useNativeXmrWalletBox, ++gridRow);
-        optionsGridPane.getChildren().add(useNativeXmrWalletBox);
+        repeatNotificationSoundComboBox = addComboBox(optionsGridPane, ++gridRow,
+                Res.get("setting.preferences.repeatNotificationSound"));
+        repeatNotificationSoundComboBox.setItems(FXCollections.observableArrayList(0, 900, 3600, 10800, 43200));
+        repeatNotificationSoundComboBox.setConverter(new StringConverter<>() {
+            @Override
+            public String toString(Integer seconds) {
+                if (seconds == null || seconds == 0) return Res.get("setting.preferences.repeatNotificationSound.off");
+                if (seconds < 3600) return Res.get("setting.preferences.repeatNotificationSound.everyMinutes", seconds / 60);
+                if (seconds == 3600) return Res.get("setting.preferences.repeatNotificationSound.everyHour");
+                return Res.get("setting.preferences.repeatNotificationSound.everyHours", seconds / 3600);
+            }
+
+            @Override
+            public Integer fromString(String string) {
+                return null;
+            }
+        });
+        repeatNotificationSoundComboBox.disableProperty().bind(useSoundForNotifications.selectedProperty().not());
+    }
+
+    private void resetPriceDeviation() {
+        deviationInputTextField.setText(FormattingUtils.formatToPercentWithSymbol(preferences.getMaxPriceDistanceInPercent()));
+        deviationInputTextField.validationResultProperty().set(new ValidationResult(true));
+    }
+
+    private void applyPriceDeviation() {
+        String input = deviationInputTextField.getText();
+        if (input.trim().isEmpty()) {
+            deviationInputTextField.setInvalid(Res.get("validation.empty"));
+            return;
+        }
+
+        try {
+            double percent = ParsingUtils.parseNumberStringToDouble(input.replace("%", ""));
+            if (!Double.isFinite(percent)) {
+                deviationInputTextField.setInvalid(Res.get("validation.NaN"));
+                return;
+            }
+            if (percent < 0 || percent > 100) {
+                deviationInputTextField.setInvalid(percent < 0 ? Res.get("validation.negative") :
+                        Res.get("setting.preferences.deviationToLarge", 100));
+                return;
+            }
+
+            double value = ParsingUtils.parsePercentStringToDouble(input);
+            if (value != preferences.getMaxPriceDistanceInPercent()) {
+                preferences.setMaxPriceDistanceInPercent(value);
+            }
+            deviationInputTextField.setText(FormattingUtils.formatToPercentWithSymbol(value));
+            deviationInputTextField.validationResultProperty().set(new ValidationResult(true));
+        } catch (IllegalArgumentException e) {
+            deviationInputTextField.setInvalid(Res.get("validation.NaN"));
+        }
     }
 
     private void initializeSeparator() {
@@ -380,18 +431,21 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
 
         preferredTradeCurrencyComboBox.setCellFactory(GUIUtil.getTradeCurrencyCellFactory("", "",
                 FXCollections.emptyObservableMap()));
+        preferredTradeCurrencyComboBox.setEditorGraphic(GUIUtil::getCurrencyFieldGraphic);
 
         Tuple3<Label, ListView<TraditionalCurrency>, VBox> traditionalTuple = addTopLabelListView(currenciesGridPane, displayCurrenciesGridRowIndex,
                 Res.get("setting.preferences.displayTraditional"));
 
         int listRowSpan = 6;
+        double listCellHeight = Layout.LIST_ROW_HEIGHT + 4; // taller cell padding in .preferences-currency-list
         GridPane.setRowSpan(traditionalTuple.third, listRowSpan);
 
         GridPane.setValignment(traditionalTuple.third, VPos.TOP);
         GridPane.setMargin(traditionalTuple.third, new Insets(10, 0, 0, 0));
         traditionalCurrenciesListView = traditionalTuple.second;
-        traditionalCurrenciesListView.setMinHeight(9 * Layout.LIST_ROW_HEIGHT + 2);
-        traditionalCurrenciesListView.setPrefHeight(10 * Layout.LIST_ROW_HEIGHT + 2);
+        traditionalCurrenciesListView.getStyleClass().add("preferences-currency-list");
+        traditionalCurrenciesListView.setMinHeight(7 * listCellHeight + 10);
+        traditionalCurrenciesListView.setPrefHeight(9 * listCellHeight + 10);
         Label placeholder = new AutoTooltipLabel(Res.get("setting.preferences.noTraditional"));
         placeholder.setWrapText(true);
         traditionalCurrenciesListView.setPlaceholder(placeholder);
@@ -400,15 +454,17 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
             public ListCell<TraditionalCurrency> call(ListView<TraditionalCurrency> list) {
                 return new ListCell<>() {
                     final Label label = new AutoTooltipLabel();
-                    final ImageView icon = ImageUtil.getImageViewById(ImageUtil.REMOVE_ICON);
-                    final Button removeButton = new AutoTooltipButton("", icon);
-                    final AnchorPane pane = new AnchorPane(label, removeButton);
+                    final Button removeButton = new AutoTooltipButton("", ImageUtil.getImageViewById(ImageUtil.REMOVE_ICON));
+                    final HBox pane = new HBox(8, label, removeButton);
 
                     {
-                        label.setLayoutY(5);
+                        pane.setAlignment(Pos.CENTER_LEFT);
+                        label.setMinWidth(0);
+                        label.setMaxWidth(Double.MAX_VALUE);
+                        HBox.setHgrow(label, Priority.ALWAYS);
                         removeButton.setId("icon-button");
+                        removeButton.getStyleClass().add("preferences-currency-remove");
                         Accessibility.setName(removeButton, Res.get("shared.remove"));
-                        AnchorPane.setRightAnchor(removeButton, -30d);
                     }
 
                     @Override
@@ -446,10 +502,11 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
         GridPane.setRowSpan(cryptoCurrenciesTuple.third, listRowSpan);
 
         GridPane.setValignment(cryptoCurrenciesTuple.third, VPos.TOP);
-        GridPane.setMargin(cryptoCurrenciesTuple.third, new Insets(0, 0, 0, 20));
+        GridPane.setMargin(cryptoCurrenciesTuple.third, new Insets(10, 0, 0, 20));
         cryptoCurrenciesListView = cryptoCurrenciesTuple.second;
-        cryptoCurrenciesListView.setMinHeight(9 * Layout.LIST_ROW_HEIGHT + 2);
-        cryptoCurrenciesListView.setPrefHeight(10 * Layout.LIST_ROW_HEIGHT + 2);
+        cryptoCurrenciesListView.getStyleClass().add("preferences-currency-list");
+        cryptoCurrenciesListView.setMinHeight(7 * listCellHeight + 10);
+        cryptoCurrenciesListView.setPrefHeight(9 * listCellHeight + 10);
         placeholder = new AutoTooltipLabel(Res.get("setting.preferences.noCryptos"));
         placeholder.setWrapText(true);
         cryptoCurrenciesListView.setPlaceholder(placeholder);
@@ -458,15 +515,17 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
             public ListCell<CryptoCurrency> call(ListView<CryptoCurrency> list) {
                 return new ListCell<>() {
                     final Label label = new AutoTooltipLabel();
-                    final ImageView icon = ImageUtil.getImageViewById(ImageUtil.REMOVE_ICON);
-                    final Button removeButton = new AutoTooltipButton("", icon);
-                    final AnchorPane pane = new AnchorPane(label, removeButton);
+                    final Button removeButton = new AutoTooltipButton("", ImageUtil.getImageViewById(ImageUtil.REMOVE_ICON));
+                    final HBox pane = new HBox(8, label, removeButton);
 
                     {
-                        label.setLayoutY(5);
+                        pane.setAlignment(Pos.CENTER_LEFT);
+                        label.setMinWidth(0);
+                        label.setMaxWidth(Double.MAX_VALUE);
+                        HBox.setHgrow(label, Priority.ALWAYS);
                         removeButton.setId("icon-button");
+                        removeButton.getStyleClass().add("preferences-currency-remove");
                         Accessibility.setName(removeButton, Res.get("shared.remove"));
-                        AnchorPane.setRightAnchor(removeButton, -30d);
                     }
 
                     @Override
@@ -569,6 +628,8 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
         useDarkMode = addSlideToggleButton(optionsGridPane, ++gridRow, Res.get("setting.preferences.useDarkMode"));
         sortMarketCurrenciesNumerically = addSlideToggleButton(optionsGridPane, ++gridRow, Res.get("setting.preferences.sortWithNumOffers"));
         hideNonAccountPaymentMethodsToggle = addSlideToggleButton(optionsGridPane, ++gridRow, Res.get("setting.preferences.onlyShowPaymentMethodsFromAccount"));
+        useSoftwareRendering = addSlideToggleButtonWithInfo(optionsGridPane, ++gridRow,
+                Res.get("setting.preferences.useSoftwareRendering"), Res.get("setting.preferences.useSoftwareRendering.info"));
         //denyApiTakerToggle = addSlideToggleButton(optionsGridPane, ++gridRow, Res.get("setting.preferences.denyApiTaker")); // TODO: re-enable?
         //notifyOnPreReleaseToggle = addSlideToggleButton(optionsGridPane, ++gridRow, Res.get("setting.preferences.notifyOnPreRelease"));
         resetDontShowAgainButton = addButton(optionsGridPane, ++gridRow, Res.get("setting.preferences.resetAllFlags"), 12);
@@ -590,7 +651,9 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
         autoConfRequiredConfirmationsTf.setValidator(new IntegerValidator(1, DevEnv.isDevMode() ? 100000000 : 1000));
 
         autoConfTradeLimitTf = addInputTextField(autoConfirmGridPane, ++localRowIndex, Res.get("setting.preferences.autoConfirmMaxTradeSize"));
-        autoConfTradeLimitTf.setValidator(new XmrValidator());
+        XmrValidator autoConfTradeLimitValidator = new XmrValidator();
+        autoConfTradeLimitValidator.setMaxValue(BigInteger.valueOf(Long.MAX_VALUE)); // the limit is stored as a long
+        autoConfTradeLimitTf.setValidator(autoConfTradeLimitValidator);
 
         autoConfServiceAddressTf = addInputTextField(autoConfirmGridPane, ++localRowIndex, Res.get("setting.preferences.autoConfirmServiceAddresses"));
         GridPane.setHgrow(autoConfServiceAddressTf, Priority.ALWAYS);
@@ -749,9 +812,10 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
 
         xmrExplorerTextField.setText(preferences.getBlockChainExplorer().name);
 
-        deviationInputTextField.setText(FormattingUtils.formatToPercentWithSymbol(preferences.getMaxPriceDistanceInPercent()));
+        resetPriceDeviation();
         deviationInputTextField.textProperty().addListener(deviationListener);
         deviationInputTextField.focusedProperty().addListener(deviationFocusedListener);
+        deviationInputTextField.setOnAction(event -> applyPriceDeviation());
 
         ignoreTradersListInputTextField.textProperty().addListener(ignoreTradersListListener);
         //referralIdInputTextField.textProperty().addListener(referralIdListener);
@@ -759,7 +823,7 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
     }
 
     private void activateDisplayCurrencies() {
-        preferredTradeCurrencyComboBox.setAutocompleteItems(tradeCurrencies);
+        preferredTradeCurrencyComboBox.setAutocompleteItems(new SortedList<>(tradeCurrencies, PREFERRED_CURRENCY_ORDER));
         preferredTradeCurrencyComboBox.getSelectionModel().select(preferences.getPreferredTradeCurrency());
         preferredTradeCurrencyComboBox.getEditor().setText(
                 preferredTradeCurrencyComboBox.getConverter().toString(preferences.getPreferredTradeCurrency()));
@@ -807,6 +871,24 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
 
         useAnimations.setSelected(preferences.isUseAnimations());
         useAnimations.setOnAction(e -> preferences.setUseAnimations(useAnimations.isSelected()));
+
+        useSoftwareRendering.setSelected(preferences.isUseSoftwareRendering());
+        useSoftwareRendering.setOnAction(e -> {
+            boolean selected = useSoftwareRendering.isSelected();
+            new Popup().information(Res.get("settings.net.needRestart"))
+                    .actionButtonText(Res.get("shared.applyAndShutDown"))
+                    .onAction(() -> {
+                        if (preferences.setUseSoftwareRendering(selected)) {
+                            UserThread.runAfter(HavenoApp.getShutDownHandler(), 500, TimeUnit.MILLISECONDS);
+                        } else {
+                            useSoftwareRendering.setSelected(preferences.isUseSoftwareRendering());
+                            new Popup().warning(Res.get("setting.preferences.useSoftwareRendering.saveFailed")).show();
+                        }
+                    })
+                    .closeButtonText(Res.get("shared.cancel"))
+                    .onClose(() -> useSoftwareRendering.setSelected(preferences.isUseSoftwareRendering()))
+                    .show();
+        });
 
         useDarkMode.setSelected(preferences.getCssTheme() == 1);
         useDarkMode.setOnAction(e -> preferences.setCssTheme(useDarkMode.isSelected()));
@@ -857,8 +939,14 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
             preferences.setUseStandbyMode(false);
         }
 
+        autoCompleteTrades.setSelected(preferences.isAutoCompleteTrades());
+        autoCompleteTrades.setOnAction(e -> preferences.setAutoCompleteTrades(autoCompleteTrades.isSelected()));
+
         useSoundForNotifications.setSelected(preferences.isUseSoundForNotifications());
         useSoundForNotifications.setOnAction(e -> preferences.setUseSoundForNotifications(useSoundForNotifications.isSelected()));
+
+        repeatNotificationSoundComboBox.setValue(preferences.getRepeatNotificationSoundSeconds());
+        repeatNotificationSoundComboBox.setOnAction(e -> preferences.setRepeatNotificationSoundSeconds(repeatNotificationSoundComboBox.getValue()));
 
         useNativeXmrWallet.setSelected(preferences.isUseNativeXmrWallet());
         useNativeXmrWallet.setOnAction(e -> {
@@ -902,8 +990,10 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
         userLanguageComboBox.setOnAction(null);
         userCountryComboBox.setOnAction(null);
         editCustomBtcExplorer.setOnAction(null);
+        onNavigationAway();
         deviationInputTextField.textProperty().removeListener(deviationListener);
         deviationInputTextField.focusedProperty().removeListener(deviationFocusedListener);
+        deviationInputTextField.setOnAction(null);
         ignoreTradersListInputTextField.textProperty().removeListener(ignoreTradersListListener);
         //referralIdInputTextField.textProperty().removeListener(referralIdListener);
         clearDataAfterDaysInputTextField.textProperty().removeListener(clearDataAfterDaysListener);
@@ -915,6 +1005,7 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
 
     private void deactivateDisplayPreferences() {
         useAnimations.setOnAction(null);
+        useSoftwareRendering.setOnAction(null);
         useDarkMode.setOnAction(null);
         preferences.getCssThemeProperty().removeListener(cssThemeListener);
         sortMarketCurrenciesNumerically.setOnAction(null);
@@ -926,7 +1017,9 @@ public class PreferencesView extends ActivatableViewAndModel<GridPane, Preferenc
         if (displayStandbyModeFeature) {
             avoidStandbyMode.setOnAction(null);
         }
+        autoCompleteTrades.setOnAction(null);
         useSoundForNotifications.setOnAction(null);
+        repeatNotificationSoundComboBox.setOnAction(null);
         useNativeXmrWallet.setOnAction(null);
     }
 

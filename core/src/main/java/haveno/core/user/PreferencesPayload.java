@@ -109,7 +109,7 @@ public final class PreferencesPayload implements PersistableEnvelope {
     private List<String> ignoreTradersList = new ArrayList<>();
     private String directoryChooserPath;
 
-    private boolean useAnimations;
+    private boolean useAnimations = true;
     private int cssTheme;
     @Nullable
     private PaymentAccount selectedPaymentAccountForCreateOffer;
@@ -155,8 +155,10 @@ public final class PreferencesPayload implements PersistableEnvelope {
 
     private XmrNodeSettings xmrNodeSettings = new XmrNodeSettings();
     private boolean depositAddressesExpanded;
-    private boolean tacAcceptedV190;
     private boolean useNativeXmrWallet;
+    private int tacAcceptedVersion;
+    private int repeatNotificationSoundSeconds = 3600;
+    private boolean autoCompleteTrades;
 
     ///////////////////////////////////////////////////////////////////////////////////////////
     // Constructor
@@ -170,8 +172,9 @@ public final class PreferencesPayload implements PersistableEnvelope {
     // PROTO BUFFER
     ///////////////////////////////////////////////////////////////////////////////////////////
 
+    // node settings are written from worker threads under this lock, so the snapshot stays coherent
     @Override
-    public Message toProtoMessage() {
+    public synchronized Message toProtoMessage() {
         protobuf.PreferencesPayload.Builder builder = protobuf.PreferencesPayload.newBuilder()
                 .setUserLanguage(userLanguage)
                 .setUserCountry((protobuf.Country) userCountry.toProtoMessage())
@@ -232,8 +235,10 @@ public final class PreferencesPayload implements PersistableEnvelope {
                 .setDenyApiTaker(denyApiTaker)
                 .setNotifyOnPreRelease(notifyOnPreRelease)
                 .setDepositAddressesExpanded(depositAddressesExpanded)
-                .setTacAcceptedV190(tacAcceptedV190)
-                .setUseNativeXmrWallet(useNativeXmrWallet);
+                .setUseNativeXmrWallet(useNativeXmrWallet)
+                .setTacAcceptedVersion(tacAcceptedVersion)
+                .setRepeatNotificationSoundSeconds(repeatNotificationSoundSeconds)
+                .setAutoCompleteTrades(autoCompleteTrades);
 
         Optional.ofNullable(backupDirectory).ifPresent(builder::setBackupDirectory);
         Optional.ofNullable(preferredTradeCurrency).ifPresent(e -> builder.setPreferredTradeCurrency((protobuf.TradeCurrency) e.toProtoMessage()));
@@ -360,8 +365,10 @@ public final class PreferencesPayload implements PersistableEnvelope {
                 proto.getNotifyOnPreRelease(),
                 XmrNodeSettings.fromProto(proto.getXmrNodeSettings()),
                 proto.getDepositAddressesExpanded(),
-                proto.getTacAcceptedV190(),
-                proto.getUseNativeXmrWallet()
+                proto.getUseNativeXmrWallet(),
+                proto.getTacAcceptedVersion(),
+                proto.getRepeatNotificationSoundSeconds(),
+                proto.getAutoCompleteTrades()
         );
     }
 }

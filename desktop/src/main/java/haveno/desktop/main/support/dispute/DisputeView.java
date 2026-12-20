@@ -34,7 +34,9 @@
 
 package haveno.desktop.main.support.dispute;
 
+import com.google.inject.Inject;
 import com.jfoenix.controls.JFXBadge;
+import com.jfoenix.controls.JFXComboBox;
 import de.jensd.fx.glyphs.materialdesignicons.MaterialDesignIcon;
 import haveno.common.UserThread;
 import haveno.common.crypto.KeyRing;
@@ -65,10 +67,13 @@ import haveno.desktop.common.view.ActivatableView;
 import haveno.desktop.components.AutoTooltipButton;
 import haveno.desktop.components.AutoTooltipLabel;
 import haveno.desktop.components.AutoTooltipTableColumn;
+import haveno.desktop.components.ButtonBadge;
+import haveno.desktop.components.FilterTextField;
 import haveno.desktop.components.HyperlinkWithIcon;
 import haveno.desktop.components.InputTextField;
 import haveno.desktop.components.PeerInfoIconDispute;
 import haveno.desktop.components.PeerInfoIconMap;
+import haveno.desktop.main.overlays.notifications.NotificationCenter;
 import haveno.desktop.main.overlays.popups.Popup;
 import haveno.desktop.main.overlays.windows.ContractWindow;
 import haveno.desktop.main.overlays.windows.DisputeSummaryWindow;
@@ -80,6 +85,8 @@ import haveno.desktop.util.DisplayUtils;
 import haveno.desktop.util.FormBuilder;
 import haveno.desktop.util.GUIUtil;
 import haveno.network.p2p.NodeAddress;
+import javafx.beans.binding.Bindings;
+import javafx.beans.binding.BooleanBinding;
 import javafx.beans.property.ReadOnlyBooleanProperty;
 import javafx.beans.property.ReadOnlyObjectWrapper;
 import javafx.beans.value.ChangeListener;
@@ -89,7 +96,9 @@ import javafx.collections.transformation.FilteredList;
 import javafx.collections.transformation.SortedList;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
+import javafx.scene.Node;
 import javafx.scene.control.Button;
+import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
 import javafx.scene.control.TableCell;
 import javafx.scene.control.TableColumn;
@@ -97,9 +106,10 @@ import javafx.scene.control.TableRow;
 import javafx.scene.control.TableView;
 import javafx.scene.control.Tooltip;
 import javafx.scene.layout.HBox;
-import javafx.scene.layout.Pane;
 import javafx.scene.layout.Priority;
+import javafx.scene.layout.Region;
 import javafx.scene.layout.VBox;
+import javafx.scene.shape.Circle;
 import javafx.scene.text.Text;
 import javafx.util.Callback;
 import javafx.util.Duration;
@@ -113,9 +123,12 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -126,7 +139,6 @@ public abstract class DisputeView extends ActivatableView<VBox, Void> implements
     public enum FilterResult {
         NO_MATCH("No Match"),
         NO_FILTER("No filter text"),
-        OPEN_DISPUTES("Open disputes"),
         TRADE_ID("Trade ID"),
         OPENING_DATE("Opening date"),
         BUYER_NODE_ADDRESS("Buyer node address"),
@@ -150,6 +162,24 @@ public abstract class DisputeView extends ActivatableView<VBox, Void> implements
         }
     }
 
+    protected enum TicketFilter {
+        OPEN("support.filter.open"),
+        CLOSED("support.closed"),
+        UNREAD("support.filter.unread"),
+        ALL("shared.all");
+
+        private final String resourceKey;
+
+        TicketFilter(String resourceKey) {
+            this.resourceKey = resourceKey;
+        }
+
+        @Override
+        public String toString() {
+            return Res.get(resourceKey);
+        }
+    }
+
     protected final DisputeManager<? extends DisputeList<Dispute>> disputeManager;
     protected final KeyRing keyRing;
     private final TradeManager tradeManager;
@@ -169,24 +199,44 @@ public abstract class DisputeView extends ActivatableView<VBox, Void> implements
 
     @Getter
     protected Dispute selectedDispute;
+    @Nullable
+    private String tradeIdToSelect;
+    @Nullable
+    private Integer traderIdToSelect;
 
     private Subscription selectedDisputeSubscription;
     protected FilteredList<Dispute> filteredList;
     protected InputTextField filterTextField;
-    private ChangeListener<String> filterTextFieldListener;
+    protected ComboBox<TicketFilter> ticketFilterComboBox;
+    private final ChangeListener<String> filterTextFieldListener = (observable, oldValue, newValue) -> applyFilteredListPredicate(newValue);
+    private final ChangeListener<TicketFilter> ticketFilterListener = (observable, oldValue, newValue) -> applyFilteredListPredicate(filterTextField.getText());
+    private final Set<Dispute> visibleDisputes = new HashSet<>();
+    private final AtomicBoolean filterRefreshPending = new AtomicBoolean();
+    private final ChangeListener<Object> filterDisputeListener = (observable, oldValue, newValue) -> refreshFilteredList();
+    private final ListChangeListener<ChatMessage> filterChatMessagesListener = change -> refreshFilteredList();
+    private final ListChangeListener<Dispute> filterDisputesListener = change -> {
+        while (change.next()) {
+            // prune by source membership so an equal replacement keeps its retention
+            visibleDisputes.retainAll(change.getList());
+            removeFilterListeners(change.getRemoved());
+            addFilterListeners(change.getAddedSubList());
+        }
+        refreshFilteredList(); // keep the placeholder and tooltip current after arrivals and removals
+    };
     protected AutoTooltipButton sigCheckButton, reOpenButton, closeButton, sendPrivateNotificationButton, reportButton, fullReportButton;
     private final Map<String, ListChangeListener<ChatMessage>> disputeChatMessagesListeners = new HashMap<>();
     @Nullable
     private ListChangeListener<Dispute> disputesListener; // Only set in mediation cases
     protected Label alertIconLabel;
+    private HBox headerControls;
     protected TableColumn<Dispute, Dispute> stateColumn;
     private Map<String, ListChangeListener<ChatMessage>> listenerByDispute = new HashMap<>();
     private Map<String, Button> chatButtonByDispute = new HashMap<>();
     private Map<String, JFXBadge> chatBadgeByDispute = new HashMap<>();
-    private Map<String, JFXBadge> newBadgeByDispute = new HashMap<>();
     @SuppressWarnings("MismatchedQueryAndUpdateOfCollection")
     private final PeerInfoIconMap avatarMap = new PeerInfoIconMap();
     protected DisputeChatPopup chatPopup;
+    private NotificationCenter notificationCenter;
 
 
     ///////////////////////////////////////////////////////////////////////////////////////////
@@ -217,24 +267,38 @@ public abstract class DisputeView extends ActivatableView<VBox, Void> implements
         this.accountAgeWitnessService = accountAgeWitnessService;
         this.arbitratorManager = arbitratorManager;
         this.useDevPrivilegeKeys = useDevPrivilegeKeys;
-        chatPopup = new DisputeChatPopup(disputeManager, formatter, preferences, this);
+    }
+
+    @Inject
+    void initializeChatPopup(NotificationCenter notificationCenter) {
+        this.notificationCenter = notificationCenter;
+        chatPopup = new DisputeChatPopup(disputeManager, formatter, preferences, this, notificationCenter);
     }
 
     @Override
     public void initialize() {
-        filterTextField = new InputTextField();
+        filterTextField = new FilterTextField();
         filterTextField.setPromptText(Res.get("shared.filter"));
         Tooltip tooltip = new Tooltip();
         tooltip.setShowDelay(Duration.millis(100));
         tooltip.setShowDuration(Duration.seconds(10));
         filterTextField.setTooltip(tooltip);
-        filterTextFieldListener = (observable, oldValue, newValue) -> applyFilteredListPredicate(filterTextField.getText());
-        HBox.setHgrow(filterTextField, Priority.ALWAYS);
+        filterTextField.setMinWidth(80);
+        filterTextField.setPrefWidth(180);
+        filterTextField.setMaxWidth(180);
+
+        ticketFilterComboBox = new JFXComboBox<>();
+        ticketFilterComboBox.getItems().setAll(TicketFilter.values());
+        ticketFilterComboBox.setValue(TicketFilter.ALL);
+        ticketFilterComboBox.setMinWidth(Region.USE_PREF_SIZE);
+        ticketFilterComboBox.setAccessibleText(Res.get("support.filter"));
+        ticketFilterComboBox.setTooltip(new Tooltip(Res.get("support.filter.tooltip")));
+        GUIUtil.applyFilledStyle(ticketFilterComboBox);
+        ticketFilterComboBox.getStyleClass().add("filter-pill");
 
         alertIconLabel = new Label();
         Text icon = getIconForLabel(MaterialDesignIcon.ALERT_CIRCLE_OUTLINE, "2em", alertIconLabel);
         icon.getStyleClass().add("alert-icon");
-        HBox.setMargin(alertIconLabel, new Insets(4, 0, 0, 10));
         alertIconLabel.setMouseTransparent(false);
         alertIconLabel.setVisible(false);
         alertIconLabel.setManaged(false);
@@ -288,38 +352,36 @@ public abstract class DisputeView extends ActivatableView<VBox, Void> implements
             new VerifyDisputeResultSignatureWindow(arbitratorManager).show();
         });
 
-        Pane spacer = new Pane();
-        HBox.setHgrow(spacer, Priority.ALWAYS);
+        headerControls = new HBox(16, alertIconLabel, ticketFilterComboBox, filterTextField);
+        headerControls.setAlignment(Pos.CENTER_LEFT);
 
-        HBox filterBox = new HBox();
-        filterBox.setSpacing(5);
-        filterBox.getChildren().addAll(filterTextField,
-                alertIconLabel,
-                spacer,
-                reOpenButton,
-                closeButton,
-                sendPrivateNotificationButton,
-                reportButton,
-                fullReportButton,
-                sigCheckButton);
-        VBox.setVgrow(filterBox, Priority.NEVER);
+        HBox actionBox = new HBox(5, sigCheckButton, reOpenButton, closeButton, sendPrivateNotificationButton, reportButton, fullReportButton);
+        actionBox.setAlignment(Pos.CENTER_RIGHT);
+        VBox.setVgrow(actionBox, Priority.NEVER);
 
         tableView = new TableView<>();
         GUIUtil.applyTableStyle(tableView);
         VBox.setVgrow(tableView, Priority.SOMETIMES);
         tableView.setMinHeight(150);
 
-        root.getChildren().addAll(filterBox, tableView);
+        root.getChildren().addAll(tableView, actionBox);
 
         setupTable();
+    }
+
+    public Region getHeaderControls() {
+        return headerControls;
     }
 
     @Override
     protected void activate() {
         filterTextField.textProperty().addListener(filterTextFieldListener);
+        ticketFilterComboBox.valueProperty().addListener(ticketFilterListener);
 
         ObservableList<Dispute> disputesAsObservableList = disputeManager.getDisputesAsObservableList();
         filteredList = new FilteredList<>(disputesAsObservableList);
+        addFilterListeners(disputesAsObservableList);
+        disputesAsObservableList.addListener(filterDisputesListener);
         applyFilteredListPredicate(filterTextField.getText());
 
         sortedList = new SortedList<>(filteredList);
@@ -347,13 +409,55 @@ public abstract class DisputeView extends ActivatableView<VBox, Void> implements
             tableView.getSelectionModel().select(0);
 
         GUIUtil.requestFocus(tableView);
+
+        if (tradeIdToSelect != null) UserThread.execute(this::selectRequestedDispute);
     }
 
     @Override
     protected void deactivate() {
         filterTextField.textProperty().removeListener(filterTextFieldListener);
+        ticketFilterComboBox.valueProperty().removeListener(ticketFilterListener);
         sortedList.comparatorProperty().unbind();
         selectedDisputeSubscription.unsubscribe();
+        ObservableList<Dispute> disputesAsObservableList = disputeManager.getDisputesAsObservableList();
+        disputesAsObservableList.removeListener(filterDisputesListener);
+        removeFilterListeners(disputesAsObservableList);
+        // freeze the inactive list without clearing the table selection or retaining new tickets
+        filteredList.setPredicate(new HashSet<>(filteredList)::contains);
+        filteredList = null;
+        visibleDisputes.clear();
+        tradeIdToSelect = null;
+        traderIdToSelect = null;
+    }
+
+    public void setTradeIdToSelect(@Nullable String tradeId) {
+        tradeIdToSelect = tradeId;
+        traderIdToSelect = null;
+    }
+
+    public void setDisputeToSelect(Dispute dispute) {
+        tradeIdToSelect = dispute.getTradeId();
+        traderIdToSelect = dispute.getTraderId();
+    }
+
+    private void selectRequestedDispute() {
+        String tradeId = tradeIdToSelect;
+        Integer traderId = traderIdToSelect;
+        tradeIdToSelect = null;
+        traderIdToSelect = null;
+        if (tradeId == null || root.getScene() == null) return;
+        disputeManager.getDisputesAsObservableList().stream()
+                .filter(dispute -> dispute.getTradeId().equals(tradeId))
+                .filter(dispute -> traderId == null || dispute.getTraderId() == traderId)
+                .filter(dispute -> getFilterResult(dispute, "") != FilterResult.NO_MATCH)
+                .findFirst().ifPresent(dispute -> {
+                    if (!sortedList.contains(dispute)) {
+                        ticketFilterComboBox.setValue(TicketFilter.ALL);
+                        filterTextField.clear();
+                    }
+                    tableView.getSelectionModel().select(dispute);
+                    tableView.scrollTo(dispute);
+                });
     }
 
 
@@ -407,35 +511,58 @@ public abstract class DisputeView extends ActivatableView<VBox, Void> implements
     protected abstract boolean senderFlag();    // implemented in the agent / client views
 
     protected void applyFilteredListPredicate(String filterString) {
+        visibleDisputes.clear();
+        updateFilteredList(filterString);
+    }
+
+    private void updateFilteredList(String filterString) {
         AtomicReference<FilterResult> filterResult = new AtomicReference<>(FilterResult.NO_FILTER);
         filteredList.setPredicate(dispute -> {
-            filterResult.set(getFilterResult(dispute, filterString));
-            return filterResult.get() != FilterResult.NO_MATCH;
+            // retain visible tickets until a filter adjustment or the next visit, respecting role eligibility
+            if (getFilterResult(dispute, "") == FilterResult.NO_MATCH) return false;
+            FilterResult result = getFilterResult(dispute, filterString);
+            if (!visibleDisputes.contains(dispute) && (result == FilterResult.NO_MATCH || !matchesTicketFilter(dispute))) return false;
+            filterResult.set(result);
+            visibleDisputes.add(dispute);
+            return true;
         });
 
-        if (filterResult.get() == FilterResult.NO_MATCH) {
-            filterTextField.getTooltip().setText("No matches found");
-        } else if (filterResult.get() == FilterResult.NO_FILTER) {
+        if (filterString.trim().isEmpty()) {
             filterTextField.getTooltip().setText("No filter applied");
-        } else if (filterResult.get() == FilterResult.OPEN_DISPUTES) {
-            filterTextField.getTooltip().setText("Show all open disputes");
+        } else if (filteredList.isEmpty()) {
+            filterTextField.getTooltip().setText("No matches found");
+        } else if (filterResult.get() == FilterResult.NO_MATCH) {
+            filterTextField.getTooltip().setText(Res.get("support.filter.tooltip"));
         } else {
             filterTextField.getTooltip().setText("Data matching filter string: " + filterResult.get().getDisplayString());
         }
 
-        GUIUtil.updateFilterPlaceholder(tableView, filteredList, filterString);
+        boolean hasFilter = !filterString.trim().isEmpty() || ticketFilterComboBox.getValue() != TicketFilter.ALL;
+        GUIUtil.updateFilterPlaceholder(tableView, hasFilter && filteredList.isEmpty() && !filteredList.getSource().isEmpty());
+    }
+
+    private boolean matchesTicketFilter(Dispute dispute) {
+        switch (ticketFilterComboBox.getValue()) {
+            case ALL:
+                return true;
+            case CLOSED:
+                return dispute.isClosed();
+            case OPEN:
+                if (!dispute.isClosed()) return true;
+                // closed tickets with unread messages also need attention
+            case UNREAD:
+                synchronized (dispute.getChatMessages()) {
+                    return dispute.unreadMessageCount(senderFlag()) > 0;
+                }
+            default:
+                return false;
+        }
     }
 
     protected FilterResult getFilterResult(Dispute dispute, String filterTerm) {
-        String filter = filterTerm.toLowerCase();
+        String filter = filterTerm.trim().toLowerCase();
         if (filter.isEmpty()) {
             return FilterResult.NO_FILTER;
-        }
-
-        // For open filter we do not want to continue further as json data would cause a match
-        if (filter.equalsIgnoreCase("open")) {
-            return !dispute.isClosed() || dispute.unreadMessageCount(senderFlag()) > 0 ?
-                    FilterResult.OPEN_DISPUTES : FilterResult.NO_MATCH;
         }
 
         if (dispute.getTradeId().toLowerCase().contains(filter)) {
@@ -549,6 +676,30 @@ public abstract class DisputeView extends ActivatableView<VBox, Void> implements
     ///////////////////////////////////////////////////////////////////////////////////////////
     // Private
     ///////////////////////////////////////////////////////////////////////////////////////////
+
+    private void refreshFilteredList() {
+        if (!filterRefreshPending.compareAndSet(false, true)) return;
+        UserThread.execute(() -> {
+            filterRefreshPending.set(false);
+            if (filteredList != null) updateFilteredList(filterTextField.getText());
+        });
+    }
+
+    private void addFilterListeners(List<? extends Dispute> disputes) {
+        disputes.forEach(dispute -> {
+            dispute.isClosedProperty().addListener(filterDisputeListener);
+            dispute.getBadgeCountProperty().addListener(filterDisputeListener);
+            dispute.getChatMessages().addListener(filterChatMessagesListener);
+        });
+    }
+
+    private void removeFilterListeners(List<? extends Dispute> disputes) {
+        disputes.forEach(dispute -> {
+            dispute.isClosedProperty().removeListener(filterDisputeListener);
+            dispute.getBadgeCountProperty().removeListener(filterDisputeListener);
+            dispute.getChatMessages().removeListener(filterChatMessagesListener);
+        });
+    }
 
     // Reopen feature is only use in mediation from both mediator and traders
     private void onDisputesAdded(List<? extends Dispute> addedDisputes) {
@@ -889,19 +1040,18 @@ public abstract class DisputeView extends ActivatableView<VBox, Void> implements
 
     protected void setupTable() {
         tableView.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY);
-        Label placeholder = new AutoTooltipLabel(Res.get("support.noTickets"));
+        Label placeholder = new AutoTooltipLabel(Res.get("support.noDisputes"));
         placeholder.setWrapText(true);
         tableView.setPlaceholder(placeholder);
         tableView.getSelectionModel().clearSelection();
 
         tableView.getColumns().add(getContractColumn());
-        maybeAddProcessColumnsForAgent();   // agent view prefers action buttons on the left
-
-        TableColumn<Dispute, Dispute> dateColumn = getDateColumn();
-        tableView.getColumns().add(dateColumn);
 
         TableColumn<Dispute, Dispute> tradeIdColumn = getTradeIdColumn();
         tableView.getColumns().add(tradeIdColumn);
+
+        TableColumn<Dispute, Dispute> dateColumn = getDateColumn();
+        tableView.getColumns().add(dateColumn);
 
         TableColumn<Dispute, Dispute> buyerOnionAddressColumn = getBuyerOnionAddressColumn();
         tableView.getColumns().add(buyerOnionAddressColumn);
@@ -931,10 +1081,6 @@ public abstract class DisputeView extends ActivatableView<VBox, Void> implements
 
         dateColumn.setSortType(TableColumn.SortType.DESCENDING);
         tableView.getSortOrder().add(dateColumn);
-    }
-
-    protected void maybeAddProcessColumnsForAgent() {
-        // Only relevant client views will impl it
     }
 
     protected void maybeAddChatColumnForClient() {
@@ -970,19 +1116,12 @@ public abstract class DisputeView extends ActivatableView<VBox, Void> implements
                                 if (item != null && !empty) {
                                     Button button = getRegularIconButton(MaterialDesignIcon.INFORMATION_OUTLINE);
                                     Accessibility.setName(button, Res.get("shared.details"));
-                                    JFXBadge badge = new JFXBadge(new Label(""), Pos.BASELINE_RIGHT);
-                                    badge.setPosition(Pos.TOP_RIGHT);
-                                    badge.setVisible(item.isNew());
-                                    badge.setText("New");
-                                    badge.getStyleClass().add("new");
-                                    newBadgeByDispute.put(item.getId(), badge);
-                                    HBox hBox = new HBox(button, badge);
+                                    HBox hBox = new HBox(button);
                                     setGraphic(hBox);
                                     button.setOnAction(e -> {
                                         tableView.getSelectionModel().select(this.getIndex());
                                         onOpenContract(item);
                                         item.setDisputeSeen(senderFlag());
-                                        badge.setVisible(item.isNew());
                                     });
                                 } else {
                                     setGraphic(null);
@@ -1019,7 +1158,6 @@ public abstract class DisputeView extends ActivatableView<VBox, Void> implements
                                         tableView.getSelectionModel().select(this.getIndex());
                                         handleOnProcessDispute(item);
                                         item.setDisputeSeen(senderFlag());
-                                        newBadgeByDispute.get(item.getId()).setVisible(item.isNew());
                                     });
                                     HBox hBox = new HBox(button);
                                     hBox.setAlignment(Pos.CENTER);
@@ -1063,15 +1201,15 @@ public abstract class DisputeView extends ActivatableView<VBox, Void> implements
                                     String id = item.getId();
                                     Button button;
                                     if (!chatButtonByDispute.containsKey(id)) {
-                                        button = FormBuilder.getIconButton(MaterialDesignIcon.COMMENT_MULTIPLE_OUTLINE);
+                                        button = FormBuilder.getChatIconButton();
                                         chatButtonByDispute.put(id, button);
-                                        button.setTooltip(new Tooltip(Res.get("tradeChat.openChat")));
                                     } else {
                                         button = chatButtonByDispute.get(id);
                                     }
                                     JFXBadge chatBadge;
                                     if (!chatBadgeByDispute.containsKey(id)) {
-                                        chatBadge = new JFXBadge(button);
+                                        chatBadge = new ButtonBadge(button);
+                                        chatBadge.getStyleClass().add("chat-badge");
                                         chatBadgeByDispute.put(id, chatBadge);
                                         chatBadge.setPosition(Pos.TOP_RIGHT);
                                     } else {
@@ -1140,7 +1278,7 @@ public abstract class DisputeView extends ActivatableView<VBox, Void> implements
     private TableColumn<Dispute, Dispute> getTradeIdColumn() {
         TableColumn<Dispute, Dispute> column = new AutoTooltipTableColumn<>(Res.get("shared.tradeId")) {
             {
-                setMinWidth(50);
+                setMinWidth(100);
                 setPrefWidth(100);
             }
         };
@@ -1151,34 +1289,52 @@ public abstract class DisputeView extends ActivatableView<VBox, Void> implements
                     public TableCell<Dispute, Dispute> call(TableColumn<Dispute, Dispute> column) {
                         return new TableCell<>() {
                             private HyperlinkWithIcon field;
+                            private BooleanBinding unreadUpdate;
+                            private final Circle dot = new Circle(3);
+
+                            {
+                                dot.getStyleClass().add("support-update-dot");
+                                Tooltip.install(dot, new Tooltip(Res.get("notification.support.unseenUpdate")));
+                            }
 
                             @Override
                             public void updateItem(final Dispute item, boolean empty) {
                                 super.updateItem(item, empty);
 
+                                if (field != null) field.setOnAction(null);
+                                field = null;
+                                dot.visibleProperty().unbind();
+                                accessibleHelpProperty().unbind();
+                                setAccessibleHelp(null);
+                                setAccessibleText(null);
+                                setText("");
+                                if (unreadUpdate != null) unreadUpdate.dispose();
+                                unreadUpdate = null;
                                 if (item != null && !empty) {
-                                    Optional<Trade> tradeOptional = tradeManager.getOpenTrade(item.getTradeId());
-                                    if (tradeOptional.isPresent()) {
+                                    unreadUpdate = item.getBadgeCountProperty().greaterThan(0);
+                                    dot.visibleProperty().bind(unreadUpdate);
+                                    accessibleHelpProperty().bind(Bindings.when(unreadUpdate)
+                                            .then(Res.get("notification.support.unseenUpdate")).otherwise(""));
+                                    Node tradeId;
+                                    Trade trade = tradeManager.getTrade(item.getTradeId());
+                                    if (trade != null) {
                                         field = new HyperlinkWithIcon(item.getShortTradeId());
+                                        field.hideIcon();
                                         Accessibility.setName(field, Accessibility.spellOut(item.getShortTradeId()));
                                         field.setMouseTransparent(false);
                                         field.setTooltip(new Tooltip(Res.get("tooltip.openPopupForDetails")));
-                                        field.setOnAction(event -> tradeDetailsWindow.show(tradeOptional.get()));
-                                        setGraphic(field);
-                                        setText("");
+                                        field.setOnAction(event -> tradeDetailsWindow.show(trade));
+                                        tradeId = field;
                                     } else {
-                                        setText(item.getShortTradeId());
+                                        tradeId = new AutoTooltipLabel(item.getShortTradeId());
                                         setAccessibleText(Accessibility.spellOut(item.getShortTradeId()));
-                                        setGraphic(null);
-                                        if (field != null)
-                                            field.setOnAction(null);
                                     }
+                                    HBox content = new HBox(6, tradeId, dot);
+                                    content.setAlignment(Pos.CENTER_LEFT);
+                                    content.setPadding(new Insets(0, 8, 0, 0));
+                                    setGraphic(content);
                                 } else {
                                     setGraphic(null);
-                                    setText("");
-                                    setAccessibleText(null);
-                                    if (field != null)
-                                        field.setOnAction(null);
                                 }
                             }
                         };
@@ -1406,15 +1562,16 @@ public abstract class DisputeView extends ActivatableView<VBox, Void> implements
                                         };
                                         closedProperty = item.isClosedProperty();
                                         closedProperty.addListener(listener);
-                                        boolean isClosed = item.isClosed();
                                         setText(getDisputeStateText(item));
-                                        if (getTableRow() != null)
-                                            getTableRow().setOpacity(isClosed && item.getBadgeCountProperty().get() == 0  ? 0.4 : 1);
+                                        subscription = EasyBind.subscribe(item.getBadgeCountProperty(), badgeCount -> {
+                                            if (getTableRow() != null)
+                                                getTableRow().setOpacity(item.isClosed() && badgeCount.intValue() == 0 ? 0.4 : 1);
+                                        });
 
                                         // subscribe to trade's dispute state
                                         Trade trade = tradeManager.getTrade(item.getTradeId());
                                         if (trade == null) log.warn("Dispute's trade is null for trade {}", item.getTradeId());
-                                        else subscription = EasyBind.subscribe(trade.disputeStateProperty(), disputeState -> setText(getDisputeStateText(item)));
+                                        else subscription = subscription.and(EasyBind.subscribe(trade.disputeStateProperty(), disputeState -> setText(getDisputeStateText(item))));
                                     } else {
                                         if (closedProperty != null) {
                                             closedProperty.removeListener(listener);
@@ -1435,12 +1592,12 @@ public abstract class DisputeView extends ActivatableView<VBox, Void> implements
     }
 
     private String getDisputeStateText(Dispute dispute) {
+        if (dispute.isClosed()) return Res.get("support.closed");
         Trade trade = tradeManager.getTrade(dispute.getTradeId());
         if (trade == null) {
-            log.warn("Dispute's trade is null for trade {}, defaulting to dispute state text 'closed'", dispute.getTradeId());
-            return Res.get("support.closed");
+            log.warn("Dispute's trade is null for trade {}, defaulting to dispute state text 'open'", dispute.getTradeId());
+            return Res.get("support.open");
         }
-        if (dispute.isClosed()) return Res.get("support.closed");
         switch (trade.getDisputeState()) {
             case NO_DISPUTE:
                 return Res.get("shared.pending");
@@ -1448,8 +1605,6 @@ public abstract class DisputeView extends ActivatableView<VBox, Void> implements
                 return Res.get("support.preparing");
             case DISPUTE_REQUESTED:
                 return Res.get("support.requested");
-            case DISPUTE_CLOSED:
-                return Res.get("support.closed");
             default:
                 return Res.get("support.open");
         }
@@ -1458,7 +1613,11 @@ public abstract class DisputeView extends ActivatableView<VBox, Void> implements
     private void openChat(Dispute dispute) {
         chatPopup.openChat(dispute, getConcreteDisputeChatSession(dispute), getCounterpartyName());
         dispute.setDisputeSeen(senderFlag());
-        newBadgeByDispute.get(dispute.getId()).setVisible(dispute.isNew());
+        updateChatMessageCount(dispute, chatBadgeByDispute.get(dispute.getId()));
+    }
+
+    @Override
+    public void onChatFocusChanged(Dispute dispute) {
         updateChatMessageCount(dispute, chatBadgeByDispute.get(dispute.getId()));
     }
 
@@ -1466,18 +1625,24 @@ public abstract class DisputeView extends ActivatableView<VBox, Void> implements
         UserThread.execute(() -> {
             if (chatBadge == null)
                 return;
-            // when the chat popup is active, we do not display new message count indicator for that item
-            if (chatPopup.isChatShown() && selectedDispute != null && dispute.getId().equals(selectedDispute.getId())) {
+            // suppress the count only while this conversation has focus
+            if (notificationCenter.isChatFocused(dispute.getChatMessages())) {
                 chatBadge.setText("");
                 chatBadge.setEnabled(false);
                 chatBadge.refreshBadge();
                 // have to UserThread.execute or the new message will be sent to peer as "read"
-                UserThread.execute(() -> dispute.setChatMessagesSeen(senderFlag()));
+                UserThread.execute(() -> {
+                    if (notificationCenter.isChatFocused(dispute.getChatMessages())) {
+                        dispute.setChatMessagesSeen(senderFlag());
+                        disputeManager.requestPersistence();
+                    }
+                });
                 return;
             }
 
-            if (canViewChatMessages(dispute) && dispute.unreadMessageCount(senderFlag()) > 0) {
-                chatBadge.setText(String.valueOf(dispute.unreadMessageCount(senderFlag())));
+            long unreadMessages = canViewChatMessages(dispute) ? dispute.unreadMessageCount(senderFlag(), false) : 0;
+            if (unreadMessages > 0) {
+                chatBadge.setText(String.valueOf(unreadMessages));
                 chatBadge.setEnabled(true);
             } else {
                 chatBadge.setText("");

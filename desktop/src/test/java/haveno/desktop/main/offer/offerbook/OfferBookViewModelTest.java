@@ -25,6 +25,8 @@ import haveno.core.locale.TraditionalCurrency;
 import haveno.core.locale.GlobalSettings;
 import haveno.core.locale.Res;
 import haveno.core.offer.Offer;
+import haveno.core.offer.OfferDirection;
+import haveno.core.offer.OfferFilterService;
 import haveno.core.offer.OfferPayload;
 import haveno.core.offer.OpenOfferManager;
 import haveno.core.payment.AliPayAccount;
@@ -44,10 +46,12 @@ import haveno.core.payment.payload.SpecificBanksAccountPayload;
 import haveno.core.provider.price.MarketPrice;
 import haveno.core.provider.price.PriceFeedService;
 import haveno.core.trade.statistics.TradeStatisticsManager;
+import haveno.core.user.Preferences;
 import haveno.core.user.User;
 import haveno.core.util.PriceUtil;
 import haveno.core.util.coin.CoinFormatter;
 import haveno.core.util.coin.ImmutableCoinFormatter;
+import haveno.desktop.maker.OfferMaker;
 import javafx.beans.property.SimpleIntegerProperty;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
@@ -61,6 +65,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Map;
 
 import static com.natpryce.makeiteasy.MakeItEasy.make;
 import static com.natpryce.makeiteasy.MakeItEasy.with;
@@ -78,6 +83,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -459,6 +465,142 @@ public class OfferBookViewModelTest {
         assertEquals("(-12.00%)", model.getPriceAsPercentage(item));
         assertEquals("12557.2046", model.getPrice(lowItem));
         assertEquals("(1.00%)", model.getPriceAsPercentage(lowItem));
+    }
+
+    @Test
+    public void testOfferCountsFollowOfferTypeFilters() {
+        OfferBookViewModel model = getOfferCountModel(OfferDirection.BUY);
+        model.onSetTradeCurrency(usd);
+
+        assertEquals(Map.of("USD", 2, "EUR", 1), model.getOfferCounts());
+        assertEquals(Map.of(PaymentMethod.SEPA_ID, 2), model.getPaymentMethodOfferCounts());
+        assertEquals(2, model.getOfferList().size());
+
+        model.onShowNoDepositOffers(true);
+        assertEquals(Map.of("USD", 1, "EUR", 1), model.getOfferCounts());
+        assertEquals(Map.of(PaymentMethod.SEPA_ID, 1), model.getPaymentMethodOfferCounts());
+        assertEquals(1, model.getOfferList().size());
+
+        model.onShowPrivateOffers(true);
+        model.onShowNoDepositOffers(false);
+        assertEquals(Map.of("USD", 1, "EUR", 3), model.getOfferCounts());
+        assertEquals(Map.of(PaymentMethod.SEPA_ID, 1), model.getPaymentMethodOfferCounts());
+        assertEquals("EUR", model.getTradeCurrencies().get(1).getCode());
+
+        model.onShowPrivateOffers(false);
+        assertEquals(Map.of("USD", 2, "EUR", 1), model.getOfferCounts());
+        assertEquals("USD", model.getTradeCurrencies().get(1).getCode());
+    }
+
+    @Test
+    public void testSellOfferCountsIgnoreNoDepositFilter() {
+        OfferBookViewModel model = getOfferCountModel(OfferDirection.SELL);
+        model.onSetTradeCurrency(usd);
+        model.onShowNoDepositOffers(true);
+
+        assertEquals(Map.of("USD", 1), model.getOfferCounts());
+        assertEquals(Map.of(PaymentMethod.SEPA_ID, 1), model.getPaymentMethodOfferCounts());
+        assertEquals(1, model.getOfferList().size());
+
+        model.onShowPrivateOffers(true);
+        assertTrue(model.getOfferCounts().isEmpty());
+        assertTrue(model.getPaymentMethodOfferCounts().isEmpty());
+        assertTrue(model.getOfferList().isEmpty());
+    }
+
+    @Test
+    public void testMatchingMyAccountsFilterKeepsMyOffers() {
+        OfferBookListItem myItem = getOfferCountItem("USD", OfferDirection.SELL, false, false);
+        OfferBookListItem peerItem = getOfferCountItem("USD", OfferDirection.SELL, false, false);
+        OfferBook offerBook = mock(OfferBook.class);
+        when(offerBook.getOfferBookListItems()).thenReturn(FXCollections.observableArrayList(myItem, peerItem));
+        OpenOfferManager openOfferManager = mock(OpenOfferManager.class);
+        when(openOfferManager.isMyOffer(myItem.getOffer())).thenReturn(true);
+        Preferences preferences = mock(Preferences.class);
+        when(preferences.getTraditionalCurrenciesAsObservable()).thenReturn(FXCollections.observableArrayList(usd));
+        when(preferences.isShowOwnOffersInOfferBook()).thenReturn(true);
+        OfferFilterService offerFilterService = mock(OfferFilterService.class);
+        when(offerFilterService.canTakeOffer(any(), anyBoolean())).thenReturn(OfferFilterService.Result.HAS_NO_SIGNED_PAYMENT_ACCOUNT);
+        OfferBookViewModel model = new FiatOfferBookViewModel(user, openOfferManager, offerBook, preferences,
+                null, null, null, null, null, null, getPriceUtil(), offerFilterService, coinFormatter, null);
+        model.initWithDirection(OfferDirection.BUY);
+        model.onSetTradeCurrency(usd);
+        assertEquals(2, model.getOfferList().size());
+
+        model.onShowOffersMatchingMyAccounts(true);
+        assertEquals(Arrays.asList(myItem), model.getOfferList());
+    }
+
+    @Test
+    public void testFilterTextMatchesPercentages() {
+        OfferBookListItem noDepositItem = getPercentItem(0, 0.01); // 0% and (1.00%)
+        OfferBookListItem minDepositItem = getPercentItem(0.15, 0.105); // 15% and (10.50%)
+        OfferBookListItem highDepositItem = getPercentItem(0.2, -0.0015); // 20% and (-0.15%)
+        OfferBook offerBook = mock(OfferBook.class);
+        when(offerBook.getOfferBookListItems()).thenReturn(FXCollections.observableArrayList(noDepositItem, minDepositItem, highDepositItem));
+        Preferences preferences = mock(Preferences.class);
+        when(preferences.getTraditionalCurrenciesAsObservable()).thenReturn(FXCollections.observableArrayList(usd));
+        OfferBookViewModel model = new FiatOfferBookViewModel(user, mock(OpenOfferManager.class), offerBook, preferences,
+                null, null, null, null, null, null, getPriceUtil(), null, coinFormatter, null);
+        model.initWithDirection(OfferDirection.BUY);
+        model.onSetTradeCurrency(usd);
+        assertEquals(3, model.getOfferList().size());
+
+        model.onFilterKeyTyped("0%");
+        assertEquals(Arrays.asList(noDepositItem), model.getOfferList());
+
+        model.onFilterKeyTyped("15%");
+        assertEquals(Arrays.asList(minDepositItem), model.getOfferList());
+
+        model.onFilterKeyTyped("0.15%");
+        assertEquals(Arrays.asList(highDepositItem), model.getOfferList());
+
+        model.onFilterKeyTyped("%");
+        assertEquals(3, model.getOfferList().size());
+    }
+
+    private OfferBookViewModel getOfferCountModel(OfferDirection direction) {
+        OfferBook offerBook = mock(OfferBook.class);
+        ObservableList<OfferBookListItem> items = FXCollections.observableArrayList(
+                getOfferCountItem("USD", OfferDirection.SELL, false, false),
+                getOfferCountItem("USD", OfferDirection.SELL, false, false),
+                getOfferCountItem("EUR", OfferDirection.SELL, false, false),
+                getOfferCountItem("EUR", OfferDirection.SELL, true, false),
+                getOfferCountItem("EUR", OfferDirection.SELL, true, false),
+                getOfferCountItem("USD", OfferDirection.SELL, true, true),
+                getOfferCountItem("EUR", OfferDirection.SELL, true, true),
+                getOfferCountItem("USD", OfferDirection.BUY, false, false));
+        when(offerBook.getOfferBookListItems()).thenReturn(items);
+        Preferences preferences = mock(Preferences.class);
+        when(preferences.getTraditionalCurrenciesAsObservable()).thenReturn(
+                FXCollections.observableArrayList(usd, new TraditionalCurrency("EUR")));
+        OfferBookViewModel model = new FiatOfferBookViewModel(user, mock(OpenOfferManager.class), offerBook,
+                preferences, null, null, null, null, null, null, getPriceUtil(), null, coinFormatter, null);
+        model.initWithDirection(direction);
+        return model;
+    }
+
+    private OfferBookListItem getOfferCountItem(String currency, OfferDirection direction, boolean isPrivate, boolean noDeposit) {
+        Offer offer = mock(Offer.class);
+        when(offer.getCounterCurrencyCode()).thenReturn(currency);
+        when(offer.getDirection()).thenReturn(direction);
+        when(offer.isPrivateOffer()).thenReturn(isPrivate);
+        when(offer.hasBuyerAsTakerWithoutDeposit()).thenReturn(noDeposit);
+        when(offer.getPaymentMethod()).thenReturn(PaymentMethod.SEPA);
+        OfferBookListItem item = mock(OfferBookListItem.class);
+        when(item.getOffer()).thenReturn(offer);
+        return item;
+    }
+
+    private OfferBookListItem getPercentItem(double buyerSecurityDepositPct, double marketPriceMarginPct) {
+        Offer offer = make(OfferMaker.xmrUsdOffer.but(
+                with(OfferMaker.direction, OfferDirection.SELL),
+                with(OfferMaker.amount, 1000000000000L),
+                with(OfferMaker.buyerSecurityDepositPct, buyerSecurityDepositPct),
+                with(OfferMaker.useMarketBasedPrice, true),
+                with(OfferMaker.marketPriceMargin, marketPriceMarginPct)));
+        offer.setPriceFeedService(mock(PriceFeedService.class));
+        return new OfferBookListItem(offer);
     }
 
     private PaymentAccount getAliPayAccount(String currencyCode) {

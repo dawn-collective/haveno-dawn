@@ -32,11 +32,13 @@
     <padding>
         <Insets bottom="15.0" left="15.0" right="15.0" top="15.0"/>
     </padding>
-    <FilterBox fx:id="filterBox" />
+    <fx:define>
+        <FilterBox fx:id="filterBox" minWidth="160" prefWidth="180" maxWidth="180"/>
+    </fx:define>
     <!-- scroll pane provides a horizontal bar when the window is narrower than the table's min width -->
     <ScrollPane fx:id="tableScrollPane" fitToWidth="true" fitToHeight="true" vbarPolicy="NEVER"
                 focusTraversable="false" styleClass="table-scroll-pane" VBox.vgrow="ALWAYS">
-        <TableView fx:id="tableView">
+        <TableView fx:id="tableView" fixedCellSize="40">
             <columns>
                 <TableColumn fx:id="dateColumn" minWidth="100" maxWidth="180"/>
                 <TableColumn fx:id="detailsColumn" minWidth="180" maxWidth="220"/>
@@ -51,6 +53,7 @@
     </ScrollPane>
     <HBox spacing="10">
         <Label fx:id="numItems"/>
+        <Label fx:id="loadErrorLabel" styleClass="error-text" visible="false" managed="false"/>
         <Region fx:id="spacer"/>
         <AutoTooltipButton fx:id="exportButton"/>
     </HBox>

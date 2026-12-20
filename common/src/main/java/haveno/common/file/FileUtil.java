@@ -30,16 +30,24 @@ import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFileAttributes;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
 import java.util.Scanner;
+import java.util.UUID;
 
 @Slf4j
 public class FileUtil {
@@ -49,7 +57,21 @@ public class FileUtil {
     public static final String CORRUPTED_BACKUP_FOLDER = "backup_of_corrupted_data";
 
     private static final String BACKUP_DIR = "backup";
-    
+
+    // restricts access where POSIX permissions are supported, without blocking access to existing data on failure
+    public static void setOwnerOnlyPermissions(Path path) {
+        try {
+            if (!java.nio.file.Files.getFileStore(path).supportsFileAttributeView(PosixFileAttributeView.class))
+                return;
+            var attributes = java.nio.file.Files.readAttributes(path, PosixFileAttributes.class);
+            var permissions = PosixFilePermissions.fromString(attributes.isDirectory() ? "rwx------" : "rw-------");
+            if (!attributes.permissions().equals(permissions))
+                java.nio.file.Files.setPosixFilePermissions(path, permissions);
+        } catch (IOException e) {
+            log.warn("Could not restrict permissions on {}: {}", path, e.getMessage());
+        }
+    }
+
     // returns false if a backup copy could not be created, true otherwise (including when there is no file to back up)
     public static boolean rollingBackup(File dir, String fileName, int numMaxBackupFiles) {
         if (numMaxBackupFiles <= 0) return true;
@@ -58,6 +80,7 @@ public class FileUtil {
             if (!backupDir.exists())
                 if (!backupDir.mkdir())
                     log.warn("make dir failed.\nBackupDir=" + backupDir.getAbsolutePath());
+            if (backupDir.isDirectory()) setOwnerOnlyPermissions(backupDir.toPath());
 
             File origFile = new File(Paths.get(dir.getAbsolutePath(), fileName).toString());
             if (origFile.exists()) {
@@ -68,10 +91,14 @@ public class FileUtil {
                 if (!backupFileDir.exists())
                     if (!backupFileDir.mkdir())
                         log.warn("make backupFileDir failed.\nBackupFileDir=" + backupFileDir.getAbsolutePath());
+                if (backupFileDir.isDirectory()) setOwnerOnlyPermissions(backupFileDir.toPath());
 
                 File backupFile = new File(Paths.get(backupFileDir.getAbsolutePath(), new Date().getTime() + "_" + fileName).toString());
 
                 try {
+                    // restrict the empty destination before copying sensitive data
+                    backupFile.createNewFile();
+                    setOwnerOnlyPermissions(backupFile.toPath());
                     Files.copy(origFile, backupFile);
 
                     pruneBackup(backupFileDir, numMaxBackupFiles);
@@ -245,6 +272,38 @@ public class FileUtil {
         }
     }
 
+    // Flush the replacement before touching the current file, then persist the rename.
+    public static void writeAtomically(Path target, byte[] bytes) throws IOException {
+        Path temp = java.nio.file.Files.createTempFile(target.toAbsolutePath().getParent(), "." + target.getFileName() + ".haveno-write-", ".tmp");
+        try {
+            try (FileChannel channel = FileChannel.open(temp, StandardOpenOption.WRITE)) {
+                ByteBuffer buffer = ByteBuffer.wrap(bytes);
+                while (buffer.hasRemaining()) channel.write(buffer);
+                channel.force(true);
+            }
+            java.nio.file.Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            syncFileAndDirectory(target);
+        } finally {
+            java.nio.file.Files.deleteIfExists(temp);
+        }
+    }
+
+    // Only use for files without a live native wallet lock; closing a descriptor can release POSIX locks.
+    public static void syncFileAndDirectory(Path path) throws IOException {
+        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.WRITE)) {
+            channel.force(true);
+        }
+        syncDirectory(path.toAbsolutePath().getParent());
+    }
+
+    public static void syncDirectory(Path path) throws IOException {
+        // Windows cannot open directory channels; flushing the renamed file also flushes its NTFS metadata.
+        if (Utilities.isWindows()) return;
+        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
+            channel.force(true);
+        }
+    }
+
     public static void copyFile(File origin, File target) throws IOException {
         if (!origin.exists()) {
             return;
@@ -278,9 +337,15 @@ public class FileUtil {
             log.warn("make dir failed");
         }
 
-        File corruptedFile = new File(Paths.get(dbDir.getAbsolutePath(), backupFolderName, fileName).toString());
+        File corruptedFile = new File(corruptedBackupDir, fileName);
         if (storageFile.exists()) {
-            renameFile(storageFile, corruptedFile);
+            // Keep the first backup at its original path for existing recovery tools.
+            try {
+                java.nio.file.Files.move(storageFile.toPath(), corruptedFile.toPath());
+            } catch (FileAlreadyExistsException e) {
+                File additionalBackup = new File(corruptedBackupDir, fileName + "." + UUID.randomUUID());
+                java.nio.file.Files.move(storageFile.toPath(), additionalBackup.toPath());
+            }
         }
     }
 

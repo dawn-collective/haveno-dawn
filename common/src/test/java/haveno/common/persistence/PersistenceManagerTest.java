@@ -18,6 +18,7 @@
 package haveno.common.persistence;
 
 import haveno.common.Payload;
+import haveno.common.crypto.CryptoException;
 import haveno.common.crypto.Encryption;
 import haveno.common.crypto.KeyRing;
 import haveno.common.crypto.KeyStorage;
@@ -29,18 +30,24 @@ import haveno.common.proto.persistable.PersistenceProtoResolver;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import javax.crypto.SecretKey;
+import javax.crypto.spec.SecretKeySpec;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class PersistenceManagerTest {
@@ -101,6 +108,27 @@ public class PersistenceManagerTest {
         assertTrue(latch.await(15, TimeUnit.SECONDS), "write did not complete");
     }
 
+    @Test
+    public void testSynchronousPersistenceSavesBeforeStartup() {
+        PersistenceManager.allServicesInitialized.set(false);
+        NavigationPath data = new NavigationPath(List.of("password-recovery"));
+        persistenceManager.initialize(data, "password-store", PersistenceManager.Source.PRIVATE);
+        persistenceManager.persistNowAndWait();
+        assertEquals(data.toProtoMessage(), persistenceManager.getPersisted().toProtoMessage());
+    }
+
+    @Test
+    public void testSynchronousPersistenceReportsWriteFailure() throws Exception {
+        NavigationPath data = new NavigationPath(List.of("password-recovery"));
+        persistenceManager.initialize(data, "password-store", PersistenceManager.Source.PRIVATE);
+        File destination = new File(dir, "password-store");
+        assertTrue(destination.mkdir());
+        Files.writeString(new File(destination, "keep").toPath(), "existing data");
+        assertThrows(CompletionException.class, () -> persistenceManager.persistNowAndWait());
+        assertEquals("existing data", Files.readString(new File(destination, "keep").toPath()));
+    }
+
+
     // Writes encrypt(payload || hmac(payload)) to a file with constant memory through the same
     // production helper PersistenceManager uses, so the fixture format can never drift from the
     // real writer. Avoids the array encrypt's peak-memory amplification for large fixtures.
@@ -134,6 +162,31 @@ public class PersistenceManagerTest {
 
         NavigationPath read = persistenceManager.getPersisted("LegacyStore");
         assertEquals(data, read);
+    }
+
+    @Test
+    public void testWrongKeyRetainsDecryptionErrorAndRecoverableFile() throws Exception {
+        byte[] originalKeyBytes = new byte[32];
+        byte[] wrongKeyBytes = new byte[32];
+        Arrays.fill(originalKeyBytes, (byte) 1);
+        Arrays.fill(wrongKeyBytes, (byte) 2);
+        SecretKey originalKey = new SecretKeySpec(originalKeyBytes, "AES");
+        SecretKey wrongKey = new SecretKeySpec(wrongKeyBytes, "AES");
+        protobuf.PersistableEnvelope expected = (protobuf.PersistableEnvelope)
+                new NavigationPath(List.of("synthetic-history-record")).toProtoMessage();
+        File storageFile = new File(dir, "WrongKeyStore");
+        writeEncryptedFile(expected.toByteArray(), originalKey, storageFile);
+        byte[] originalBytes = Files.readAllBytes(storageFile.toPath());
+
+        IOException failure = assertThrows(IOException.class, () -> PersistenceManager.readEncrypted(storageFile, wrongKey));
+        assertEquals(1, failure.getSuppressed().length);
+        assertTrue(failure.getSuppressed()[0] instanceof CryptoException);
+
+        assertNull(persistenceManager.getPersisted("WrongKeyStore"));
+        assertFalse(storageFile.exists());
+        File backup = new File(dir, FileUtil.CORRUPTED_BACKUP_FOLDER + "/WrongKeyStore");
+        assertArrayEquals(originalBytes, Files.readAllBytes(backup.toPath()));
+        assertEquals(expected, PersistenceManager.readEncrypted(backup, originalKey));
     }
 
     @Test

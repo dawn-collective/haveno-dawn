@@ -1,6 +1,7 @@
 package haveno.core.api;
 
 import com.google.inject.Singleton;
+import haveno.core.alert.Alert;
 import haveno.core.api.model.TradeInfo;
 import haveno.core.support.messages.ChatMessage;
 import haveno.core.trade.BuyerTrade;
@@ -27,6 +28,12 @@ public class CoreNotificationService {
     public void addListener(@NonNull NotificationListener listener) {
         synchronized (lock) {
             listeners.add(listener);
+        }
+    }
+
+    public void removeListener(@NonNull NotificationListener listener) {
+        synchronized (lock) {
+            listeners.remove(listener);
         }
     }
 
@@ -63,6 +70,10 @@ public class CoreNotificationService {
         if (trade instanceof SellerTrade && phase == Trade.Phase.PAYMENT_SENT) HavenoUtils.playChimeSound();
 
         // send notification
+        sendTradeNotification(trade, title, message);
+    }
+
+    public void sendTradeNotification(Trade trade, String title, String message) {
         sendNotification(NotificationMessage.newBuilder()
                 .setType(NotificationType.TRADE_UPDATE)
                 .setTrade(TradeInfo.toTradeInfo(trade).toProtoMessage())
@@ -73,11 +84,19 @@ public class CoreNotificationService {
     }
 
     public void sendChatNotification(ChatMessage chatMessage) {
-        HavenoUtils.playChimeSound();
+        HavenoUtils.playChatSound();
         sendNotification(NotificationMessage.newBuilder()
                 .setType(NotificationType.CHAT_MESSAGE)
                 .setTimestamp(System.currentTimeMillis())
                 .setChatMessage(chatMessage.toProtoNetworkEnvelope().getChatMessage())
+                .build());
+    }
+
+    public void sendAlertNotification(Alert alert) {
+        sendNotification(NotificationMessage.newBuilder()
+                .setType(NotificationType.ALERT)
+                .setTimestamp(System.currentTimeMillis())
+                .setAlert(alert.toProtoMessage().getAlert())
                 .build());
     }
 

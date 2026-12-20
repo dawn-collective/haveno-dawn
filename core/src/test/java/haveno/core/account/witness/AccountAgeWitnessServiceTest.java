@@ -18,17 +18,25 @@
 package haveno.core.account.witness;
 
 import haveno.common.crypto.CryptoException;
+import haveno.common.crypto.Encryption;
 import haveno.common.crypto.Hash;
 import haveno.common.crypto.KeyRing;
 import haveno.common.crypto.KeyStorage;
 import haveno.common.crypto.PubKeyRing;
 import haveno.common.crypto.Sig;
+import haveno.common.handlers.ErrorMessageHandler;
+import haveno.common.handlers.ResultHandler;
+import haveno.common.taskrunner.TaskRunner;
 import haveno.common.util.Utilities;
 import haveno.core.account.sign.SignedWitness;
 import haveno.core.account.sign.SignedWitnessService;
 import haveno.core.filter.FilterManager;
 import haveno.core.locale.CountryUtil;
+import haveno.core.offer.Offer;
+import haveno.core.offer.OfferDirection;
+import haveno.core.offer.OfferRestrictions;
 import haveno.core.offer.OfferPayload;
+import haveno.core.payment.PaymentAccount;
 import haveno.core.payment.ChargeBackRisk;
 import haveno.core.payment.payload.PaymentAccountPayload;
 import haveno.core.payment.payload.PaymentMethod;
@@ -40,13 +48,22 @@ import haveno.core.support.dispute.arbitration.TraderDataItem;
 import haveno.core.support.dispute.arbitration.arbitrator.ArbitratorManager;
 import haveno.core.trade.Contract;
 import haveno.core.trade.HavenoUtils;
+import haveno.core.trade.SellerAsMakerTrade;
+import haveno.core.trade.Trade;
+import haveno.core.trade.TradeManager;
+import haveno.core.trade.protocol.ProcessModel;
+import haveno.core.trade.protocol.TradePeer;
+import haveno.core.trade.protocol.tasks.VerifyPeersAccountAgeWitness;
 import haveno.network.p2p.P2PService;
+import haveno.network.p2p.storage.payload.PersistableNetworkPayload;
 import haveno.network.p2p.storage.persistence.AppendOnlyDataStoreService;
 import org.bitcoinj.core.ECKey;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
+import java.math.BigInteger;
 import java.io.File;
 import java.io.IOException;
 import java.security.KeyPair;
@@ -57,14 +74,23 @@ import java.util.Calendar;
 import java.util.Date;
 import java.util.GregorianCalendar;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
 import static haveno.core.payment.payload.PaymentMethod.getPaymentMethod;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 
@@ -81,6 +107,53 @@ public class AccountAgeWitnessServiceTest {
     private File dir1;
     private File dir2;
     private File dir3;
+
+    @Test
+    public void testSignedOfferChecksRevealedAccountInsteadOfClaimedWitness() {
+        AccountAgeWitnessService witnesses = mock(AccountAgeWitnessService.class);
+        Trade trade = mock(SellerAsMakerTrade.class);
+        ProcessModel model = mock(ProcessModel.class);
+        TradePeer peer = new TradePeer();
+        PubKeyRing keys = new PubKeyRing(publicKey, Encryption.generateKeyPair().getPublic());
+        PaymentAccountPayload payload = mock(PaymentAccountPayload.class);
+        peer.setPubKeyRing(keys);
+        peer.setPaymentAccountPayload(payload);
+        peer.setAccountAgeWitnessNonce(new byte[]{1});
+        peer.setAccountAgeWitnessSignature(new byte[]{2});
+        AccountAgeWitness claimed = new AccountAgeWitness(new byte[20], 1);
+        AccountAgeWitness actual = new AccountAgeWitness(new byte[]{3}, 1);
+        peer.setAccountAgeWitness(claimed);
+        when(witnesses.isPeersSignedWitness(eq(claimed), eq(publicKey), anyBoolean())).thenReturn(true);
+        when(witnesses.findWitness(payload, keys)).thenReturn(Optional.of(actual));
+        when(witnesses.verifyAccountAgeWitness(any(), any(), any(), any(), any(), any())).thenReturn(true);
+        when(trade.getTradePeer()).thenReturn(peer);
+        when(trade.getProcessModel()).thenReturn(model);
+        when(model.getAccountAgeWitnessService()).thenReturn(witnesses);
+        when(model.getTradeManager()).thenReturn(mock(TradeManager.class));
+        Offer offer = mock(Offer.class);
+        when(offer.getCounterCurrencyCode()).thenReturn("USD");
+        when(offer.requiresSignedTaker()).thenReturn(true);
+        when(trade.getOffer()).thenReturn(offer);
+        for (boolean aged : List.of(false, true)) {
+            when(trade.isTakerSignAgeVerified()).thenReturn(aged);
+            for (boolean signed : List.of(false, true)) {
+                when(witnesses.isPeersSignedWitness(actual, publicKey, aged)).thenReturn(signed);
+                when(witnesses.isPeersSignedWitness(actual, publicKey, !aged)).thenReturn(!signed);
+                ResultHandler result = mock(ResultHandler.class);
+                ErrorMessageHandler error = mock(ErrorMessageHandler.class);
+                TaskRunner<Trade> runner = new TaskRunner<>(trade, Trade.class, result, error);
+                runner.addTasks(VerifyPeersAccountAgeWitness.class);
+                runner.run();
+                if (signed) {
+                    verify(result).handleResult();
+                    verify(error, never()).handleErrorMessage(anyString());
+                } else {
+                    verify(error).handleErrorMessage(contains("payment account is not signed"));
+                    verify(result, never()).handleResult();
+                }
+            }
+        }
+    }
 
     @BeforeEach
     public void setup() throws IOException {
@@ -111,6 +184,71 @@ public class AccountAgeWitnessServiceTest {
         dir.delete();
         dir.mkdir();
         return dir;
+    }
+
+    @Test
+    public void backdatedUnsignedWitnessDoesNotBypassTradeLimits() {
+        KeyRing keyRing = mock(KeyRing.class);
+        when(keyRing.getPubKeyRing()).thenReturn(new PubKeyRing(Sig.generateKeyPair().getPublic(),
+                haveno.common.crypto.Encryption.generateKeyPair().getPublic()));
+        SignedWitnessService signatures = mock(SignedWitnessService.class);
+        AccountAgeWitnessService witnessService = new AccountAgeWitnessService(keyRing, null, null, signatures,
+                mock(ChargeBackRisk.class), null, mock(AppendOnlyDataStoreService.class), Clock.systemUTC(), mock(FilterManager.class));
+        PaymentAccountPayload payload = mock(PaymentAccountPayload.class);
+        when(payload.getAgeWitnessInputData()).thenReturn(new byte[]{1});
+        when(payload.getSalt()).thenReturn(new byte[]{2});
+        AccountAgeWitness witness = new AccountAgeWitness(witnessService.getMyWitness(payload).getHash(),
+                Utilities.getUTCDate(2018, Calendar.JANUARY, 1).getTime());
+        witnessService.addToMap(witness);
+        PaymentAccount account = mock(PaymentAccount.class);
+        when(account.getPaymentAccountPayload()).thenReturn(payload);
+        when(account.getPaymentMethod()).thenReturn(PaymentMethod.SEPA);
+        assertFalse(witnessService.myHasTradeLimitException(account));
+        assertEquals(OfferRestrictions.TOLERATED_SMALL_TRADE_AMOUNT.longValueExact(),
+                witnessService.getMyTradeLimit(account, "EUR", OfferDirection.BUY, false));
+
+        Offer offer = mock(Offer.class);
+        when(offer.getAccountAgeWitnessHashAsHex()).thenReturn(Optional.of(Utilities.encodeToHex(witness.getHash())));
+        when(offer.getCounterCurrencyCode()).thenReturn("EUR");
+        when(offer.getPaymentMethod()).thenReturn(PaymentMethod.SEPA);
+        when(offer.getDirection()).thenReturn(OfferDirection.BUY);
+        BigInteger amount = OfferRestrictions.TOLERATED_SMALL_TRADE_AMOUNT.add(BigInteger.ONE);
+        assertFalse(witnessService.verifyPeersTradeAmount(offer, amount, error -> {}));
+        when(signatures.isSignedByArbitrator(witness)).thenReturn(true);
+        assertTrue(witnessService.verifyPeersTradeAmount(offer, amount, error -> {}));
+        assertTrue(witnessService.myHasTradeLimitException(account));
+    }
+
+    @Test
+    public void traderPublishesMissingPeerWitnessBeforeSigning() {
+        KeyRing keyRing = mock(KeyRing.class);
+        KeyPair signatureKeyPair = Sig.generateKeyPair();
+        when(keyRing.getSignatureKeyPair()).thenReturn(signatureKeyPair);
+        when(keyRing.getPubKeyRing()).thenReturn(new PubKeyRing(signatureKeyPair.getPublic(), Encryption.generateKeyPair().getPublic()));
+        P2PService p2pService = mock(P2PService.class);
+        SignedWitnessService signatures = new SignedWitnessService(keyRing, p2pService, mock(ArbitratorManager.class), null,
+                mock(AppendOnlyDataStoreService.class), null, mock(FilterManager.class), Clock.systemUTC());
+        AccountAgeWitnessService witnessService = new AccountAgeWitnessService(keyRing, p2pService, null, signatures,
+                mock(ChargeBackRisk.class), null, mock(AppendOnlyDataStoreService.class), Clock.systemUTC(), mock(FilterManager.class));
+        PaymentAccountPayload payload = mock(PaymentAccountPayload.class);
+        when(payload.getAgeWitnessInputData()).thenReturn(new byte[]{1});
+        when(payload.getSalt()).thenReturn(new byte[]{2});
+        PubKeyRing peersKeys = new PubKeyRing(publicKey, Encryption.generateKeyPair().getPublic());
+        TradePeer peer = new TradePeer();
+        peer.setPubKeyRing(peersKeys);
+        peer.setPaymentAccountPayload(payload);
+        Trade trade = mock(SellerAsMakerTrade.class);
+        when(trade.getTradePeer()).thenReturn(peer);
+        when(trade.getAmount()).thenReturn(SignedWitnessService.MINIMUM_TRADE_AMOUNT_FOR_SIGNING);
+        when(trade.getId()).thenReturn("trade");
+
+        Optional<SignedWitness> signedWitness = witnessService.traderSignAndPublishPeersAccountAgeWitness(trade);
+        byte[] peersWitnessHash = witnessService.getNewWitness(payload, peersKeys).getHash();
+        assertArrayEquals(peersWitnessHash, signedWitness.orElseThrow().getAccountAgeWitnessHash());
+        ArgumentCaptor<PersistableNetworkPayload> published = ArgumentCaptor.forClass(PersistableNetworkPayload.class);
+        verify(p2pService).addPersistableNetworkPayload(published.capture(), eq(false));
+        assertArrayEquals(peersWitnessHash, published.getValue().getHash());
+        assertSame(published.getValue(), peer.getAccountAgeWitness());
     }
 
     @Disabled
@@ -299,6 +437,13 @@ public class AccountAgeWitnessServiceTest {
         assertTrue(service.accountIsSigner(aew2));
         assertFalse(service.accountIsSigner(aew3));
         assertTrue(signedWitnessService.isSignedAccountAgeWitness(aew3));
+
+        // a signature younger than the signer age only counts where the sign age is not required
+        PublicKey key3 = pubKeyRing3.getSignaturePubKey();
+        assertTrue(service.isPeersSignedWitness(aew2, pubKeyRing2.getSignaturePubKey()));
+        assertFalse(service.isPeersSignedWitness(aew3, key3));
+        assertTrue(service.isPeersSignedWitness(aew3, key3, false));
+        assertFalse(service.isPeersSignedWitness(aew3, key3, true));
 
         // Remove SignedWitness signed by arbitrator
         @SuppressWarnings("OptionalGetWithoutIsPresent")

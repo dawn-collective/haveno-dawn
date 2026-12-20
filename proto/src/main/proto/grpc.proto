@@ -84,6 +84,8 @@ service Account {
     }
     rpc CreateAccount (CreateAccountRequest) returns (CreateAccountReply) {
     }
+    rpc CreateAccountFromSeed (CreateAccountFromSeedRequest) returns (CreateAccountFromSeedReply) {
+    }
     rpc OpenAccount (OpenAccountRequest) returns (OpenAccountReply) {
     }
     rpc IsAppInitialized (IsAppInitializedRequest) returns (IsAppInitializedReply) {
@@ -97,6 +99,8 @@ service Account {
     rpc BackupAccount (BackupAccountRequest) returns (stream BackupAccountReply) {
     }
     rpc RestoreAccount (RestoreAccountRequest) returns (RestoreAccountReply) {
+    }
+    rpc RestoreXmrWalletFromSeed (RestoreXmrWalletFromSeedRequest) returns (RestoreXmrWalletFromSeedReply) {
     }
 }
 
@@ -121,6 +125,17 @@ message CreateAccountRequest {
 message CreateAccountReply {
 }
 
+// Create the account with its main wallet restored from seed. Omit height and date to scan from genesis.
+message CreateAccountFromSeedRequest {
+    string password = 1;
+    string seed = 2;
+    optional uint64 restore_height = 3; // exclusive with restore_date
+    string restore_date = 4; // YYYY-MM-DD
+}
+
+message CreateAccountFromSeedReply {
+}
+
 message OpenAccountRequest {
     string password = 1;
 }
@@ -141,6 +156,7 @@ message ChangePasswordRequest {
 }
 
 message ChangePasswordReply {
+    repeated string retained_wallet_backups = 1;
 }
 
 message CloseAccountRequest {
@@ -170,6 +186,17 @@ message RestoreAccountRequest {
 }
 
 message RestoreAccountReply {
+}
+
+// Replace the main wallet from seed, cancel open offers, and restart. The old wallet is backed up for existing trades.
+// Omit height and date to scan from genesis.
+message RestoreXmrWalletFromSeedRequest {
+    string seed = 1;
+    optional uint64 restore_height = 2; // exclusive with restore_date
+    string restore_date = 3; // YYYY-MM-DD
+}
+
+message RestoreXmrWalletFromSeedReply {
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////
@@ -266,6 +293,8 @@ service Notifications {
     }
     rpc SendNotification (SendNotificationRequest) returns (SendNotificationReply) { // only used for testing
     }
+    rpc GetAlert (GetAlertRequest) returns (GetAlertReply) {
+    }
 }
 
 message RegisterNotificationListenerRequest {
@@ -278,6 +307,7 @@ message NotificationMessage {
         KEEP_ALIVE = 2;
         TRADE_UPDATE = 3;
         CHAT_MESSAGE = 4;
+        ALERT = 5;
     }
 
     string id = 1;
@@ -287,6 +317,7 @@ message NotificationMessage {
     string message = 5;
     TradeInfo trade = 6;
     ChatMessage chat_message = 7;
+    Alert alert = 8;
 }
 
 message SendNotificationRequest {
@@ -294,6 +325,13 @@ message SendNotificationRequest {
 }
 
 message SendNotificationReply {
+}
+
+message GetAlertRequest {
+}
+
+message GetAlertReply {
+    Alert alert = 1;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////
@@ -513,6 +551,7 @@ message PostOfferRequest {
     bool buyer_as_taker_without_deposit = 13;
     string extra_info = 14;
     string source_offer_id = 15;
+    bool require_signed_taker = 16;
 }
 
 message PostOfferReply {
@@ -593,6 +632,7 @@ message OfferInfo {
     repeated string accepted_country_codes = 35;
     string accepted_countries_string = 36;
     string city = 37;
+    bool require_signed_taker = 38;
 }
 
 message AvailabilityResultWithDescription {
@@ -794,6 +834,12 @@ service Trades {
     }
     rpc ConfirmPaymentReceived (ConfirmPaymentReceivedRequest) returns (ConfirmPaymentReceivedReply) {
     }
+    rpc RequestCancelTrade (RequestCancelTradeRequest) returns (RequestCancelTradeReply) {
+    }
+    rpc ConfirmCancelTrade (ConfirmCancelTradeRequest) returns (ConfirmCancelTradeReply) {
+    }
+    rpc DeclineCancelTrade (DeclineCancelTradeRequest) returns (DeclineCancelTradeReply) {
+    }
     rpc CompleteTrade (CompleteTradeRequest) returns (CompleteTradeReply) {
     }
     rpc WithdrawFunds (WithdrawFundsRequest) returns (WithdrawFundsReply) {
@@ -830,6 +876,27 @@ message ConfirmPaymentReceivedRequest {
 message ConfirmPaymentReceivedReply {
 }
 
+message RequestCancelTradeRequest {
+    string trade_id = 1;
+}
+
+message RequestCancelTradeReply {
+}
+
+message ConfirmCancelTradeRequest {
+    string trade_id = 1;
+}
+
+message ConfirmCancelTradeReply {
+}
+
+message DeclineCancelTradeRequest {
+    string trade_id = 1;
+}
+
+message DeclineCancelTradeReply {
+}
+
 message GetTradeRequest {
     string trade_id = 1;
 }
@@ -839,13 +906,12 @@ message GetTradeReply {
 }
 
 message GetTradesRequest {
-    // Rpc method GetTrades parameter determining what category of trade list is is being requested.
     enum Category {
-        OPEN = 0;       // Get all currently open trades.
-        CLOSED = 1;     // Get all completed trades.
-        FAILED = 2;     // Get all failed trades.
+        OPEN = 0;
+        CLOSED = 1;
+        FAILED = 2;
     }
-    Category category = 1;
+    optional Category category = 1;
 }
 
 message GetTradesReply {
@@ -929,6 +995,10 @@ message TradeInfo {
     uint64 start_time = 40;
     uint64 max_duration_ms = 41;
     uint64 deadline_time = 42;
+    string buyer_cancel_state = 45;
+    string seller_cancel_state = 46;
+    bool is_canceled = 47;
+    bool is_cancel_signed = 48; // the buyer signed the cancel payout, so the payment must not be sent
 }
 
 message ContractInfo {

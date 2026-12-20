@@ -42,6 +42,7 @@ import haveno.desktop.util.GUIUtil;
 import java.math.BigInteger;
 import java.util.Comparator;
 import javafx.beans.property.ReadOnlyObjectWrapper;
+import javafx.collections.ListChangeListener;
 import javafx.collections.ObservableList;
 import javafx.collections.transformation.FilteredList;
 import javafx.collections.transformation.SortedList;
@@ -86,6 +87,7 @@ public class FailedTradesView extends ActivatableViewAndModel<VBox, FailedTrades
     private final TradeDetailsWindow tradeDetailsWindow;
     private SortedList<FailedTradesListItem> sortedList;
     private FilteredList<FailedTradesListItem> filteredList;
+    private final ListChangeListener<FailedTradesListItem> numItemsListener = c -> updateNumItems();
     private EventHandler<KeyEvent> keyEventEventHandler;
     private Scene scene;
     private XmrWalletService xmrWalletService;
@@ -105,6 +107,7 @@ public class FailedTradesView extends ActivatableViewAndModel<VBox, FailedTrades
 
     @Override
     public void initialize() {
+        filterBox.setInputFillWidth(0);
         GUIUtil.applyTableStyle(tableView);
 
         priceColumn.setGraphic(new AutoTooltipLabel(Res.get("shared.price")));
@@ -165,6 +168,10 @@ public class FailedTradesView extends ActivatableViewAndModel<VBox, FailedTrades
         HBox.setHgrow(footerSpacer, Priority.ALWAYS);
         HBox.setMargin(exportButton, new Insets(0, 10, 0, 0));
         exportButton.updateText(Res.get("shared.exportCSV"));
+    }
+
+    public Region getHeaderControls() {
+        return filterBox;
     }
 
     @Override
@@ -230,7 +237,8 @@ public class FailedTradesView extends ActivatableViewAndModel<VBox, FailedTrades
             return row;
         });
 
-        numItems.setText(Res.get("shared.numItemsLabel", sortedList.size()));
+        updateNumItems();
+        sortedList.addListener(numItemsListener);
         exportButton.setOnAction(event -> {
             ObservableList<TableColumn<FailedTradesListItem, ?>> tableColumns = tableView.getColumns();
             int reportColumns = tableColumns.size() - 1;    // CSV report excludes the last column (an icon)
@@ -286,9 +294,14 @@ public class FailedTradesView extends ActivatableViewAndModel<VBox, FailedTrades
         }
 
         sortedList.comparatorProperty().unbind();
+        sortedList.removeListener(numItemsListener);
         exportButton.setOnAction(null);
 
         filterBox.deactivate();
+    }
+
+    private void updateNumItems() {
+        numItems.setText(Res.get("shared.numItemsLabel", sortedList.size()));
     }
 
 
@@ -340,6 +353,7 @@ public class FailedTradesView extends ActivatableViewAndModel<VBox, FailedTrades
                                 super.updateItem(item, empty);
                                 if (item != null && !empty) {
                                     field = new HyperlinkWithIcon(item.getTrade().getShortId());
+                                    field.hideIcon();
                                     Accessibility.setName(field, Accessibility.spellOut(item.getTrade().getShortId()));
                                     field.setOnAction(event -> tradeDetailsWindow.show(item.getTrade()));
                                     field.setTooltip(new Tooltip(Res.get("tooltip.openPopupForDetails")));

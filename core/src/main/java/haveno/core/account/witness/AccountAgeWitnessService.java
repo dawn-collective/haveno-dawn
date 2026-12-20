@@ -82,8 +82,7 @@ import org.bitcoinj.core.Utils;
 
 @Slf4j
 public class AccountAgeWitnessService {
-    private static final Date RELEASE = Utilities.getUTCDate(2017, GregorianCalendar.NOVEMBER, 11);
-    private static final long SAFE_ACCOUNT_AGE_DATE = Utilities.getUTCDate(2019, GregorianCalendar.MARCH, 1).getTime();
+    public static final Date RELEASE = Utilities.getUTCDate(2017, GregorianCalendar.NOVEMBER, 11);
 
     public enum AccountAge {
         UNVERIFIED,
@@ -176,8 +175,7 @@ public class AccountAgeWitnessService {
 
         accountAgeWitnessUtils = new AccountAgeWitnessUtils(
                 this,
-                signedWitnessService,
-                keyRing);
+                signedWitnessService);
 
         // We need to add that early (before onAllServicesInitialized) as it will be used at startup.
         appendOnlyDataStoreService.addService(accountAgeWitnessStorageService);
@@ -303,6 +301,21 @@ public class AccountAgeWitnessService {
         return accountAgeWitnessHash.isPresent() ?
                 getWitnessByHashAsHex(accountAgeWitnessHash.get()) :
                 Optional.empty();
+    }
+
+    // Whether the witness is signed by an arbitrator or for at least the signer age, with the peer's signature key as its owner
+    public boolean isPeersSignedWitness(AccountAgeWitness witness, PublicKey peersSignaturePubKey) {
+        return signedWitnessService.isSignerAccountAgeWitness(witness, Sig.getPublicKeyBytes(peersSignaturePubKey));
+    }
+
+    public boolean isPeersSignedWitness(byte[] witnessHash, PublicKey peersSignaturePubKey) {
+        return getWitnessByHash(witnessHash).map(witness -> isPeersSignedWitness(witness, peersSignaturePubKey)).orElse(false);
+    }
+
+    // Like isPeersSignedWitness, but any sign age counts unless requireSignAge
+    public boolean isPeersSignedWitness(AccountAgeWitness witness, PublicKey peersSignaturePubKey, boolean requireSignAge) {
+        return requireSignAge ? isPeersSignedWitness(witness, peersSignaturePubKey) :
+                signedWitnessService.isSignedAccountAgeWitness(witness, Sig.getPublicKeyBytes(peersSignaturePubKey));
     }
 
     private Optional<AccountAgeWitness> findTradePeerWitness(Trade trade) {
@@ -466,19 +479,13 @@ public class AccountAgeWitnessService {
     // Trade limit exceptions
     ///////////////////////////////////////////////////////////////////////////////////////////
 
-    private boolean isImmature(AccountAgeWitness accountAgeWitness) {
-        return accountAgeWitness.getDate() > SAFE_ACCOUNT_AGE_DATE;
-    }
-
     public boolean myHasTradeLimitException(PaymentAccount myPaymentAccount) {
         return hasTradeLimitException(getMyWitness(myPaymentAccount.getPaymentAccountPayload()));
     }
 
-    // There are no trade limits on accounts that
-    // - are mature
-    // - were signed by an arbitrator
+    // Accounts signed by an arbitrator are exempt from the signing-age trade limits.
     private boolean hasTradeLimitException(AccountAgeWitness accountAgeWitness) {
-        return !isImmature(accountAgeWitness) || signedWitnessService.isSignedByArbitrator(accountAgeWitness);
+        return signedWitnessService.isSignedByArbitrator(accountAgeWitness);
     }
 
     ///////////////////////////////////////////////////////////////////////////////////////////
@@ -491,7 +498,7 @@ public class AccountAgeWitnessService {
         return accountAgeWitnessOptional.orElseGet(() -> getNewWitness(paymentAccountPayload, keyRing.getPubKeyRing()));
     }
 
-    private byte[] getMyWitnessHash(PaymentAccountPayload paymentAccountPayload) {
+    public byte[] getMyWitnessHash(PaymentAccountPayload paymentAccountPayload) {
         return getMyWitness(paymentAccountPayload).getHash();
     }
 
@@ -752,8 +759,7 @@ public class AccountAgeWitnessService {
         checkNotNull(trade.getTradePeer().getPubKeyRing(), "Peer must have a keyring");
         PublicKey peersPubKey = trade.getTradePeer().getPubKeyRing().getSignaturePubKey();
         checkNotNull(peersPubKey, "Peers pub key must not be null");
-        AccountAgeWitness peersWitness = findTradePeerWitness(trade).orElse(null);
-        checkNotNull(peersWitness, "Not able to find peers witness, unable to sign for trade " + trade.toString());
+        AccountAgeWitness peersWitness = findTradePeerWitness(trade).orElseGet(() -> publishTradePeerWitness(trade));
         BigInteger tradeAmount = trade.getAmount();
         checkNotNull(tradeAmount, "Trade amount must not be null");
 
@@ -763,6 +769,18 @@ public class AccountAgeWitnessService {
             log.warn("Trader failed to sign witness, exception {}", e.toString());
         }
         return Optional.empty();
+    }
+
+    // A witness which never reached the network would leave the peer's account unsignable; its hash derives from the
+    // verified payment account, and a new date does not bypass signing-age trade limits.
+    private AccountAgeWitness publishTradePeerWitness(Trade trade) {
+        TradePeer tradePeer = trade.getTradePeer();
+        checkNotNull(tradePeer.getPaymentAccountPayload(), "Peer must have a payment account payload");
+        AccountAgeWitness peersWitness = getNewWitness(tradePeer.getPaymentAccountPayload(), tradePeer.getPubKeyRing());
+        log.info("Publishing missing account age witness {} of peer for trade {}", Utilities.bytesAsHexString(peersWitness.getHash()), trade.getId());
+        p2PService.addPersistableNetworkPayload(peersWitness, false);
+        tradePeer.setAccountAgeWitness(peersWitness);
+        return peersWitness;
     }
 
     // Called by the buyer with its seller-signed witness from the PaymentReceivedMessage; all fields are
@@ -866,6 +884,10 @@ public class AccountAgeWitnessService {
                         sellerPubKeyRing.getSignaturePubKey()))
                 .orElse(null);
         return Stream.of(buyerData, sellerData);
+    }
+
+    public boolean isMyAccountSigned(PaymentAccount paymentAccount) {
+        return isPeersSignedWitness(getMyWitness(paymentAccount.getPaymentAccountPayload()), keyRing.getPubKeyRing().getSignaturePubKey());
     }
 
     public boolean hasSignedWitness(Offer offer) {
@@ -976,12 +998,18 @@ public class AccountAgeWitnessService {
         checkNotNull(trade.getOffer(), "offer must not be null");
         PaymentAccountPayload sellerPaymentAccountPayload = trade.getSeller().getPaymentAccountPayload();
         AccountAgeWitness myWitness = getMyWitness(sellerPaymentAccountPayload);
-
-        getAccountAgeWitnessUtils().witnessDebugLog(trade, myWitness);
-
-        return accountIsSigner(myWitness) &&
-                !peerHasSignedWitness(trade) &&
-                tradeAmountIsSufficient(trade.getAmount());
+        boolean isSigner = accountIsSigner(myWitness);
+        boolean peerHasSignedWitness = peerHasSignedWitness(trade);
+        boolean amountIsSufficient = tradeAmountIsSufficient(trade.getAmount());
+        log.info("Account signing check for {} {}: my witness {} (signer={}), peer witness {} (signed={}), trade amount sufficient={}",
+                trade.getClass().getSimpleName(),
+                trade.getId(),
+                getSignState(myWitness).name(),
+                isSigner,
+                findTradePeerWitness(trade).map(witness -> getSignState(witness).name()).orElse("missing"),
+                peerHasSignedWitness,
+                amountIsSufficient);
+        return isSigner && !peerHasSignedWitness && amountIsSufficient;
     }
 
     public String getSignInfoFromAccount(PaymentAccount paymentAccount) {

@@ -28,6 +28,8 @@ configure(rootProject) {
             '--add-opens=javafx.graphics/com.sun.javafx.scene=ALL-UNNAMED',
             '--add-opens=javafx.graphics/com.sun.javafx.scene.text=ALL-UNNAMED',
             '--add-opens=javafx.graphics/com.sun.javafx.css=ALL-UNNAMED',
+            '--add-opens=javafx.graphics/com.sun.prism=ALL-UNNAMED',
+            '--add-opens=javafx.graphics/com.sun.javafx.tk.quantum=ALL-UNNAMED',
             '--add-opens=javafx.graphics/javafx.stage=ALL-UNNAMED',
             '--add-opens=javafx.graphics/javafx.scene=ALL-UNNAMED',
             '--add-opens=java.base/java.lang.reflect=ALL-UNNAMED',
@@ -35,14 +37,14 @@ configure(rootProject) {
             '--add-opens=java.base/java.util=ALL-UNNAMED',
             '--add-opens=java.base/java.nio=ALL-UNNAMED',
             '--add-opens=java.base/sun.nio.ch=ALL-UNNAMED',
-        ]
+        ] + (Os.isFamily(Os.FAMILY_WINDOWS) ? ['--add-opens=javafx.graphics/com.sun.prism.d3d=ALL-UNNAMED'] : []) // the d3d package only ships in the Windows JavaFX jar
 
         // Shared runtime flags for all Haveno JVM processes
         havenoCommonJvmArgs = [
             '-XX:+ExitOnOutOfMemoryError',
             '-XX:+EnableDynamicAgentLoading',
             '-XX:-OmitStackTraceInFastThrow', // keep frames on hot repeated exceptions so logs stay diagnosable
-            '-Djava.net.preferIPv4Stack=true',
+            '-XX:-UseBASE64Intrinsics', // CVE-2026-114938: the AVX-512 decoder overflows the heap on unpatched JDKs
             '-Dfile.encoding=UTF-8',
             '-Dstdout.encoding=UTF-8',
             '-Dstderr.encoding=UTF-8',
@@ -228,8 +230,8 @@ configure(subprojects) {
     }
 
     repositories {
+        //mavenLocal()
         mavenCentral()
-        //mavenLocal();
         maven { url = uri('https://jitpack.io') }
     }
 
@@ -620,16 +622,16 @@ configure(project(':core')) {
         doLast {
             // get monero binaries download url
             Map moneroBinaries = [
-                'linux-x86_64'         : 'https://github.com/haveno-dex/monero/releases/download/release12/monero-bins-haveno-linux-x86_64.tar.gz',
-                'linux-x86_64-sha256'  : '13703183dab474deec11b20d17eb208734d6a36a84dbacaba5652beb4bf037e1',
-                'linux-aarch64'        : 'https://github.com/haveno-dex/monero/releases/download/release12/monero-bins-haveno-linux-aarch64.tar.gz',
-                'linux-aarch64-sha256' : '59b940f6d204186fba0ece14f14fc403e1c8f6ce4d65b9f0bd1aeb02726081be',
-                'mac'                  : 'https://github.com/haveno-dex/monero/releases/download/release12/monero-bins-haveno-mac.tar.gz',
-                'mac-sha256'           : '8aa12fcccffc8c7729b5be66285ca02f2253db1805125f70c186313ab5117f97',
-                'mac-aarch64'          : 'https://github.com/haveno-dex/monero/releases/download/release12/monero-bins-haveno-mac-aarch64.tar.gz',
-                'mac-aarch64-sha256'   : 'afa27e21aff3de83d36c866d8c35670910987ef9798b0f603886f5f40d560478',
-                'windows'              : 'https://github.com/haveno-dex/monero/releases/download/release12/monero-bins-haveno-windows.zip',
-                'windows-sha256'       : 'f928eca6c904bea8f4113c4735e51203bb78c6660e6d54c2bfff40e38d2e7763'
+                'linux-x86_64'         : 'https://github.com/haveno-dex/monero/releases/download/release20/monero-bins-haveno-linux-x86_64.tar.gz',
+                'linux-x86_64-sha256'  : '7383162a4e8c9ba811952350d16687bd2b3d9fecdc1e3198d15212a02820ad0d',
+                'linux-aarch64'        : 'https://github.com/haveno-dex/monero/releases/download/release20/monero-bins-haveno-linux-aarch64.tar.gz',
+                'linux-aarch64-sha256' : '22dfeb77b0423db742a4bfddad761df863013dea4b021143d9c04c9cac64f564',
+                'mac'                  : 'https://github.com/haveno-dex/monero/releases/download/release20/monero-bins-haveno-mac.tar.gz',
+                'mac-sha256'           : '4ed837e26a26946cc3f3d322052801da251effe1f29932318440e0971c0c1c7b',
+                'mac-aarch64'          : 'https://github.com/haveno-dex/monero/releases/download/release20/monero-bins-haveno-mac-aarch64.tar.gz',
+                'mac-aarch64-sha256'   : 'ceeac7af2251e80d15e6f6ef3a8ebdfc31ed58a4d59701731c2effc599742020',
+                'windows'              : 'https://github.com/haveno-dex/monero/releases/download/release20/monero-bins-haveno-windows.zip',
+                'windows-sha256'       : '7e3e18b20e0d9a1eada4aaa88a53828a90a85f6ddf1a02f9eda30ddfb0525008'
             ]
 
             String architecture = System.getProperty("os.arch").toLowerCase()
@@ -662,6 +664,8 @@ configure(project(':core')) {
                 moneroRpcFile = new File(localnetDir, 'monero-wallet-rpc')
             }
             if (ext.dependencyDownloadedAndVerified || !monerodFile.exists() || !moneroRpcFile.exists()) {
+                monerodFile.delete() // replace rather than overwrite in place, which macOS kills on launch
+                moneroRpcFile.delete()
                 if (Os.isFamily(Os.FAMILY_WINDOWS)) {
                     ext.extractArchiveZip(moneroArchiveFile, localnetDir)
                 } else {
@@ -931,6 +935,8 @@ configure(project(':relay')) {
             exclude(module: 'httpclient')
             exclude(module: 'httpcore')
         }
+        implementation libs.httpclient5
+        implementation libs.httpcore5
         implementation libs.spark.core
         implementation libs.pushy
         implementation libs.commons.codec
@@ -1031,12 +1037,16 @@ configure(project(':daemon')) {
             exclude(module: 'animal-sniffer-annotations')
             exclude(module: 'guava')
         }
-        runtimeOnly(libs.grpc.netty.shaded) {
+        implementation(libs.grpc.netty.shaded) {
             exclude(module: 'animal-sniffer-annotations')
             exclude(module: 'guava')
         }
         testAnnotationProcessor libs.lombok
         testCompileOnly libs.lombok
+        testImplementation(libs.grpc.inprocess) {
+            exclude(module: 'animal-sniffer-annotations')
+            exclude(module: 'guava')
+        }
         testImplementation libs.junit.jupiter.api
         testImplementation libs.junit.jupiter.params
         testRuntimeOnly(libs.junit.jupiter.engine)

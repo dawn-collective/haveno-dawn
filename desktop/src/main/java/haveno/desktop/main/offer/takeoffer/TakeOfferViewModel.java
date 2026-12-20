@@ -238,16 +238,13 @@ class TakeOfferViewModel extends ActivatableWithDataModel<TakeOfferDataModel> im
         takeOfferResultHandler = resultHandler;
         takeOfferRequested = true;
         showTransactionPublishedScreen.set(false);
-        dataModel.onTakeOffer(trade -> {
+        dataModel.onTakeOffer(trade -> UserThread.execute(() -> {
             this.trade = trade;
             takeOfferCompleted.set(true);
             trade.stateProperty().addListener(tradeStateListener);
             applyTradeState();
             applyTradeErrorMessage(trade.getErrorMessage());
-            takeOfferCompleted.set(true);
-        }, errMessage -> {
-            applyTradeErrorMessage(errMessage);
-        });
+        }), errMessage -> UserThread.execute(() -> applyTradeErrorMessage(errMessage)));
 
         updateButtonDisableState();
         updateSpinnerInfo();
@@ -412,6 +409,8 @@ class TakeOfferViewModel extends ActivatableWithDataModel<TakeOfferDataModel> im
                         offerWarning.set(Res.get("takeOffer.failed.userIgnored"));
                     else if (availabilityResult == AvailabilityResult.MAKER_DENIED_TAKER)
                         offerWarning.set(Res.get("takeOffer.failed.makerDeniedTaker"));
+                    else if (availabilityResult == AvailabilityResult.UNSIGNED_TAKER_ACCOUNT)
+                        offerWarning.set(Res.get("takeOffer.failed.unsignedTakerAccount"));
                     else if (availabilityResult != null && availabilityResult != AvailabilityResult.OFFER_TAKEN)
                         offerWarning.set(Res.get("takeOffer.failed.availabilityResult", availabilityResult.description()));
                     else if (takeOfferRequested)
@@ -477,12 +476,12 @@ class TakeOfferViewModel extends ActivatableWithDataModel<TakeOfferDataModel> im
                     }
                 }
             }
+            if (takeOfferResultHandler != null)
+                takeOfferResultHandler.run();
+
             this.errorMessage.set(errorMessage + appendMsg);
 
             updateSpinnerInfo();
-
-            if (takeOfferResultHandler != null)
-                takeOfferResultHandler.run();
         } else {
             this.errorMessage.set(null);
         }

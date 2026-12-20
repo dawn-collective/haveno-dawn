@@ -25,12 +25,14 @@ import haveno.common.Timer;
 import haveno.common.UserThread;
 import haveno.common.util.Tuple2;
 import haveno.common.util.Utilities;
+import haveno.core.api.model.XmrBalanceInfo;
 import haveno.core.locale.GlobalSettings;
 import haveno.core.locale.LanguageUtil;
 import haveno.core.locale.Res;
 import haveno.core.provider.price.MarketPrice;
 import haveno.core.user.Preferences;
 import haveno.desktop.Navigation;
+import haveno.desktop.app.HavenoApp;
 import haveno.desktop.common.view.CachingViewLoader;
 import haveno.desktop.common.view.FxmlView;
 import haveno.desktop.common.view.InitializableView;
@@ -60,20 +62,23 @@ import haveno.desktop.util.Accessibility;
 import haveno.desktop.util.DisplayUtils;
 import haveno.desktop.util.GUIUtil;
 import haveno.desktop.util.Transitions;
-import java.text.DecimalFormat;
-import java.text.NumberFormat;
+import java.math.BigInteger;
 import java.util.Date;
-import java.util.Locale;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import javafx.animation.Animation;
 import javafx.animation.KeyFrame;
 import javafx.animation.Timeline;
-import javafx.beans.binding.ObjectBinding;
+import javafx.beans.binding.Bindings;
 import javafx.beans.property.BooleanProperty;
+import javafx.beans.property.ReadOnlyBooleanProperty;
+import javafx.beans.property.ReadOnlyLongProperty;
 import javafx.beans.property.SimpleBooleanProperty;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.beans.property.StringProperty;
 import javafx.beans.value.ChangeListener;
+import javafx.collections.ListChangeListener;
+import javafx.css.PseudoClass;
 import javafx.event.EventTarget;
 import javafx.geometry.Bounds;
 import javafx.geometry.Insets;
@@ -85,6 +90,7 @@ import javafx.scene.Cursor;
 import javafx.scene.Node;
 import javafx.scene.control.Button;
 import javafx.scene.control.ComboBox;
+import javafx.scene.control.Hyperlink;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListCell;
 import javafx.scene.control.ProgressBar;
@@ -108,9 +114,11 @@ import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
 import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
+import javafx.scene.shape.Circle;
 import javafx.scene.text.TextAlignment;
 import javafx.stage.PopupWindow;
 import javafx.util.Duration;
+import javax.annotation.Nullable;
 import lombok.Getter;
 import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
@@ -137,7 +145,7 @@ public class MainView extends InitializableView<StackPane, MainViewModel>  {
     private Label splashP2PNetworkLabel;
     private ProgressBar xmrSyncIndicator;
     private Label xmrSplashInfo;
-    private Popup p2PNetworkWarnMsgPopup, xmrNetworkWarnMsgPopup;
+    private Popup p2PNetworkWarnMsgPopup;
     private String lastP2PNetworkWarnMsg;
     private long lastP2PNetworkWarnMsgPopupTime;
     private static final long P2P_NETWORK_WARN_MSG_POPUP_THROTTLE_MS = 10 * 60 * 1000;
@@ -154,11 +162,11 @@ public class MainView extends InitializableView<StackPane, MainViewModel>  {
     }
 
     public static void blurLight() {
-        transitions.blur(MainView.rootContainer, 150, -0.6, false, 15); // darken quickly so popups gain contrast on show
+        transitions.blur(MainView.rootContainer, Transitions.DEFAULT_DURATION, -0.6, false, 15);
     }
 
     public static void blurUltraLight() {
-        transitions.blur(MainView.rootContainer, 150, -0.6, false, 15); // darken quickly so popups gain contrast on show
+        transitions.blur(MainView.rootContainer, Transitions.DEFAULT_DURATION, -0.6, false, 15);
     }
 
     public static void darken() {
@@ -200,14 +208,11 @@ public class MainView extends InitializableView<StackPane, MainViewModel>  {
         ToggleButton accountButton = new SecondaryNavButton(AccountView.class, Res.get("mainView.menu.account"), "image-account");
         ToggleButton settingsButton = new SecondaryNavButton(SettingsView.class, Res.get("mainView.menu.settings"), "image-settings");
 
-        JFXBadge portfolioButtonWithBadge = new JFXBadge(portfolioButton);
-        JFXBadge supportButtonWithBadge = new JFXBadge(supportButton);
+        StackPane portfolioButtonWithBadge = createNotificationButton(portfolioButton, model.getUnreadPortfolio(),
+                Res.get("notification.trade.unreadUpdates"), model.getOpenTradeCount());
+        StackPane supportButtonWithDot = createNotificationButton(supportButton, model.getShowOpenSupportTicketsNotification(),
+                Res.get("notification.chat.unreadSupportTickets"), null);
         JFXBadge settingsButtonWithBadge = new JFXBadge(settingsButton);
-
-        Locale locale = GlobalSettings.getLocale();
-        DecimalFormat currencyFormat = (DecimalFormat) NumberFormat.getNumberInstance(locale);
-        currencyFormat.setMinimumFractionDigits(2);
-        currencyFormat.setMaximumFractionDigits(2);
 
         root.sceneProperty().addListener((observable, oldValue, newValue) -> {
             if (newValue != null) {
@@ -235,97 +240,26 @@ public class MainView extends InitializableView<StackPane, MainViewModel>  {
 
 
         Tuple2<ComboBox<PriceFeedComboBoxItem>, VBox> marketPriceBox = getMarketPriceBox();
-        ComboBox<PriceFeedComboBoxItem> priceComboBox = marketPriceBox.first;
-
-        priceComboBox.getSelectionModel().selectedItemProperty().addListener((observable, oldValue, newValue) ->
-                model.setPriceFeedComboBoxItem(newValue));
-        ChangeListener<PriceFeedComboBoxItem> selectedPriceFeedItemListener = (observable, oldValue, newValue) -> {
-            if (newValue != null)
-                priceComboBox.getSelectionModel().select(newValue);
-
-        };
-        model.getSelectedPriceFeedComboBoxItemProperty().addListener(selectedPriceFeedItemListener);
-        priceComboBox.setItems(model.getPriceFeedComboBoxItems());
 
         Tuple2<Label, VBox> availableBalanceBox = getBalanceBox(Res.get("mainView.balance.available"),
+                model.getAvailableBalance(),
                 () -> navigation.navigateTo(MainView.class, FundsView.class, DepositView.class));
-        availableBalanceBox.first.textProperty().bind(model.getAvailableBalance());
-        availableBalanceBox.first.tooltipProperty().bind(new ObjectBinding<>() {
-            {
-                bind(model.getAvailableBalance());
-                bind(model.getMarketPrice());
-            }
-
-            @Override
-            protected Tooltip computeValue() {
-                String tooltipText = Res.get("mainView.balance.available");
-                try {
-                    String preferredTradeCurrency = model.getPreferences().getPreferredTradeCurrency().getCode();
-                    double availableBalance = Double.parseDouble(
-                            model.getAvailableBalance().getValue().replace("XMR", ""));
-                    double marketPrice = Double.parseDouble(model.getMarketPrice(preferredTradeCurrency).getValue());
-                    tooltipText += "\n" + currencyFormat.format(availableBalance * marketPrice) +
-                            " " + preferredTradeCurrency;
-                } catch (NullPointerException | NumberFormatException e) {
-                    // Either the balance or market price is not available yet
-                }
-                return new Tooltip(tooltipText);
-            }
-        });
+        availableBalanceBox.first.setTooltip(getBalanceTooltip(Res.get("mainView.balance.available"),
+                model.getAvailableBalance(), XmrBalanceInfo::getAvailableBalance));
 
         // reserved funds are held by open offers or open trades, so go to their holder
         Tuple2<Label, VBox> reservedBalanceBox = getBalanceBox(Res.get("mainView.balance.reserved.short"),
+                model.getReservedBalance(),
                 () -> navigation.navigateTo(MainView.class, PortfolioView.class,
                         model.hasOpenOffers() ? OpenOffersView.class : PendingTradesView.class));
-        reservedBalanceBox.first.textProperty().bind(model.getReservedBalance());
-        reservedBalanceBox.first.tooltipProperty().bind(new ObjectBinding<>() {
-            {
-                bind(model.getReservedBalance());
-                bind(model.getMarketPrice());
-            }
-
-            @Override
-            protected Tooltip computeValue() {
-                String tooltipText = Res.get("mainView.balance.reserved");
-                try {
-                    String preferredTradeCurrency = model.getPreferences().getPreferredTradeCurrency().getCode();
-                    double reservedBalance = Double.parseDouble(
-                            model.getReservedBalance().getValue().replace("XMR", ""));
-                    double marketPrice = Double.parseDouble(model.getMarketPrice(preferredTradeCurrency).getValue());
-                    tooltipText += "\n" + currencyFormat.format(reservedBalance * marketPrice) +
-                            " " + preferredTradeCurrency;
-                } catch (NullPointerException | NumberFormatException e) {
-                    // Either the balance or market price is not available yet
-                }
-                return new Tooltip(tooltipText);
-            }
-        });
+        reservedBalanceBox.first.setTooltip(getBalanceTooltip(Res.get("mainView.balance.reserved"),
+                model.getReservedBalance(), XmrBalanceInfo::getReservedBalance));
 
         Tuple2<Label, VBox> pendingBalanceBox = getBalanceBox(Res.get("mainView.balance.pending.short"),
+                model.getPendingBalance(),
                 () -> navigation.navigateTo(MainView.class, FundsView.class, TransactionsView.class));
-        pendingBalanceBox.first.textProperty().bind(model.getPendingBalance());
-        pendingBalanceBox.first.tooltipProperty().bind(new ObjectBinding<>() {
-            {
-                bind(model.getPendingBalance());
-                bind(model.getMarketPrice());
-            }
-
-            @Override
-            protected Tooltip computeValue() {
-                String tooltipText = Res.get("mainView.balance.pending");
-                try {
-                    String preferredTradeCurrency = model.getPreferences().getPreferredTradeCurrency().getCode();
-                    double lockedBalance = Double.parseDouble(
-                            model.getPendingBalance().getValue().replace("XMR", ""));
-                    double marketPrice = Double.parseDouble(model.getMarketPrice(preferredTradeCurrency).getValue());
-                    tooltipText += "\n" + currencyFormat.format(lockedBalance * marketPrice) +
-                            " " + preferredTradeCurrency;
-                } catch (NullPointerException | NumberFormatException e) {
-                    // Either the balance or market price is not available yet
-                }
-                return new Tooltip(tooltipText);
-            }
-        });
+        pendingBalanceBox.first.setTooltip(getBalanceTooltip(Res.get("mainView.balance.pending"),
+                model.getPendingBalance(), XmrBalanceInfo::getPendingBalance));
 
         // add spacer to center the nav buttons when window is small
         Region rightSpacer = new Region();
@@ -356,12 +290,10 @@ public class MainView extends InitializableView<StackPane, MainViewModel>  {
         }};
         navPane.setAlignment(Pos.CENTER);
 
-        HBox secondaryNav = new HBox(supportButtonWithBadge, accountButton, settingsButtonWithBadge);
+        HBox secondaryNav = new HBox(supportButtonWithDot, accountButton, settingsButtonWithBadge);
         secondaryNav.getStyleClass().add("nav-secondary");
         secondaryNav.setAlignment(Pos.CENTER_RIGHT);
         secondaryNav.setPickOnBounds(false);
-        HBox.setHgrow(secondaryNav, Priority.ALWAYS);
-        AnchorPane.setLeftAnchor(secondaryNav, 0.0);
         AnchorPane.setRightAnchor(secondaryNav, 0.0);
         AnchorPane.setTopAnchor(secondaryNav, 0.0);
 
@@ -391,8 +323,6 @@ public class MainView extends InitializableView<StackPane, MainViewModel>  {
         }};
         baseApplicationContainer.setBottom(createFooter());
 
-        setupBadge(portfolioButtonWithBadge, model.getNumPendingTrades(), model.getShowPendingTradesNotification());
-        setupBadge(supportButtonWithBadge, model.getNumOpenSupportTickets(), model.getShowOpenSupportTicketsNotification());
         setupBadge(settingsButtonWithBadge, new SimpleStringProperty(Res.get("shared.new")), new SimpleBooleanProperty(false));
         settingsButtonWithBadge.getStyleClass().add("new");
 
@@ -402,6 +332,12 @@ public class MainView extends InitializableView<StackPane, MainViewModel>  {
 
                 Class<? extends View> viewClass = viewPath.tip();
                 View view = viewLoader.load(viewClass);
+                if (view instanceof PortfolioView portfolioView)
+                    portfolioView.reserveNavigationWidth(secondaryNav.widthProperty());
+                else if (view instanceof FundsView fundsView)
+                    fundsView.reserveNavigationWidth(secondaryNav.widthProperty());
+                else if (view instanceof SupportView supportView)
+                    supportView.reserveNavigationWidth(secondaryNav.widthProperty());
                 contentContainer.getChildren().setAll(view.getRoot());
 
                 try {
@@ -424,7 +360,8 @@ public class MainView extends InitializableView<StackPane, MainViewModel>  {
 
         model.getShowAppScreen().addListener((ov, oldValue, newValue) -> {
             if (newValue) {
-
+                // queue welcome before restoring a view that may also show a popup
+                model.maybeShowWelcomeWindow();
                 navigation.navigateToPreviousVisitedView();
 
                 // fade the shell's branding overlay out to reveal the app, then dispose the status listeners
@@ -477,9 +414,24 @@ public class MainView extends InitializableView<StackPane, MainViewModel>  {
         return spacer;
     }
 
-    private Tuple2<Label, VBox> getBalanceBox(String text, Runnable onClick) {
+    private Tooltip getBalanceTooltip(String title, StringProperty balance, Function<XmrBalanceInfo, BigInteger> amount) {
+        Tooltip tooltip = new Tooltip();
+        tooltip.textProperty().bind(Bindings.createStringBinding(() -> {
+            XmrBalanceInfo info = model.balanceInfoProperty().get();
+            String estimate = DisplayUtils.formatBalanceEstimate(info == null ? null : amount.apply(info),
+                    model.balancePriceProperty().get());
+            String tooltipText = title;
+            if (balance.get() != null && !balance.get().isEmpty()) tooltipText += "\n" + balance.get();
+            return estimate == null ? tooltipText : tooltipText + "\n" + estimate;
+        }, balance, model.balanceInfoProperty(), model.balancePriceProperty(), GlobalSettings.localeProperty()));
+        return tooltip;
+    }
+
+    private Tuple2<Label, VBox> getBalanceBox(String text, StringProperty balance, Runnable onClick) {
         Label balanceDisplay = new Label();
         balanceDisplay.getStyleClass().add("nav-balance-display");
+        balanceDisplay.textProperty().bind(Bindings.createStringBinding(
+                () -> DisplayUtils.formatCompactXmr(balance.get()), balance));
 
         Label label = new Label(text);
         label.getStyleClass().add("nav-balance-label");
@@ -491,6 +443,13 @@ public class MainView extends InitializableView<StackPane, MainViewModel>  {
         vBox.setPickOnBounds(true);
         vBox.setOnMouseClicked(e -> onClick.run());
         Accessibility.asButton(vBox, text);
+        vBox.accessibleHelpProperty().bind(balance);
+        // show the tooltip over the entire box, including its padding and caption
+        balanceDisplay.tooltipProperty().addListener((observable, oldValue, newValue) -> {
+            Tooltip.uninstall(vBox, oldValue);
+            Tooltip.uninstall(balanceDisplay, newValue);
+            if (newValue != null) Tooltip.install(vBox, newValue);
+        });
         return new Tuple2<>(balanceDisplay, vBox);
     }
 
@@ -509,6 +468,7 @@ public class MainView extends InitializableView<StackPane, MainViewModel>  {
                     textProperty().bind(item.displayStringProperty);
                 } else {
                     textProperty().unbind();
+                    setText(null);
                 }
             }
         };
@@ -527,6 +487,31 @@ public class MainView extends InitializableView<StackPane, MainViewModel>  {
         ListCell<PriceFeedComboBoxItem> buttonCell = getPriceFeedComboBoxListCell();
         buttonCell.setId("price-feed-combo");
         priceComboBox.setButtonCell(buttonCell);
+
+        // list mutations can change the combo selection; only forward selections made outside synchronization
+        boolean[] updatingPriceComboBox = new boolean[1];
+        Runnable synchronizePriceComboBox = () -> {
+            updatingPriceComboBox[0] = true;
+            try {
+                if (!priceComboBox.getItems().equals(model.getPriceFeedComboBoxItems())) {
+                    // clear the value so the skin rebinds the button cell after replacing rows
+                    priceComboBox.setValue(null);
+                    priceComboBox.getItems().setAll(model.getPriceFeedComboBoxItems());
+                }
+                PriceFeedComboBoxItem selectedItem = model.getSelectedPriceFeedComboBoxItemProperty().get();
+                priceComboBox.getSelectionModel().select(selectedItem);
+                priceComboBox.setValue(selectedItem);
+            } finally {
+                updatingPriceComboBox[0] = false;
+            }
+        };
+        model.getPriceFeedComboBoxItems().addListener((ListChangeListener<PriceFeedComboBoxItem>) c -> synchronizePriceComboBox.run());
+        model.getSelectedPriceFeedComboBoxItemProperty().addListener((observable, oldValue, newValue) -> synchronizePriceComboBox.run());
+
+        priceComboBox.valueProperty().addListener((observable, oldValue, newValue) -> {
+            if (!updatingPriceComboBox[0]) model.setPriceFeedComboBoxItem(newValue);
+        });
+        synchronizePriceComboBox.run();
 
         Label marketPriceLabel = new Label();
 
@@ -685,7 +670,7 @@ public class MainView extends InitializableView<StackPane, MainViewModel>  {
 
         splashP2PNetworkBusyAnimation = new BusyAnimation(false);
 
-        splashP2PNetworkErrorMsgListener = (ov, oldValue, newValue) -> {
+        splashP2PNetworkErrorMsgListener = (ov, oldValue, newValue) -> UserThread.execute(() -> {
             if (newValue != null) {
                 splashP2PNetworkLabel.setId("splash-error-state-msg");
                 splashP2PNetworkLabel.getStyleClass().remove("sub-info");
@@ -703,7 +688,7 @@ public class MainView extends InitializableView<StackPane, MainViewModel>  {
                 splashP2PNetworkBusyAnimation.setDisable(false);
                 splashP2PNetworkBusyAnimation.play();
             }
-        };
+        });
         model.getP2pNetworkWarnMsg().addListener(splashP2PNetworkErrorMsgListener);
 
         ImageView splashP2PNetworkIcon = new ImageView();
@@ -737,10 +722,10 @@ public class MainView extends InitializableView<StackPane, MainViewModel>  {
         };
         model.getP2PNetworkIconId().addListener(splashP2PNetworkIconIdListener);
 
-        splashP2PNetworkVisibleListener = (ov, oldValue, newValue) -> {
+        splashP2PNetworkVisibleListener = (ov, oldValue, newValue) -> UserThread.execute(() -> {
             splashP2PNetworkBusyAnimation.setDisable(!newValue);
             if (newValue) splashP2PNetworkBusyAnimation.play();
-        };
+        });
 
         model.getSplashP2PNetworkAnimationVisible().addListener(splashP2PNetworkVisibleListener);
 
@@ -750,7 +735,12 @@ public class MainView extends InitializableView<StackPane, MainViewModel>  {
         splashP2PNetworkBox.setPrefHeight(30);
         splashP2PNetworkBox.getChildren().addAll(splashP2PNetworkLabel, splashP2PNetworkBusyAnimation, splashP2PNetworkIcon, showTorNetworkSettingsButton);
 
-        vBox.getChildren().addAll(blockchainSyncBox, xmrSyncIndicator, splashP2PNetworkBox);
+        Hyperlink recovery = new Hyperlink(Res.get("password.recovery.link"));
+        recovery.setWrapText(true);
+        recovery.visibleProperty().bind(model.getPasswordRecoveryRequired());
+        recovery.managedProperty().bind(recovery.visibleProperty());
+        recovery.setOnAction(event -> HavenoApp.getPasswordRecoveryHandler().run());
+        vBox.getChildren().addAll(blockchainSyncBox, xmrSyncIndicator, splashP2PNetworkBox, recovery);
         return vBox;
     }
 
@@ -798,14 +788,9 @@ public class MainView extends InitializableView<StackPane, MainViewModel>  {
                 if (newValue != null && !newValue.isEmpty()) {
                     xmrInfoLabel.setId("splash-error-state-msg");
                     if (!xmrInfoLabel.getStyleClass().contains("error-text")) xmrInfoLabel.getStyleClass().add("error-text");
-                    if (xmrNetworkWarnMsgPopup != null) xmrNetworkWarnMsgPopup.hide(); // hide replaced popup so it cannot linger
-                    xmrNetworkWarnMsgPopup = new Popup().warning(newValue);
-                    xmrNetworkWarnMsgPopup.show();
                 } else {
                     xmrInfoLabel.setId("footer-pane");
                     xmrInfoLabel.getStyleClass().remove("error-text");
-                    if (xmrNetworkWarnMsgPopup != null)
-                        xmrNetworkWarnMsgPopup.hide();
                 }
             });
         });
@@ -968,6 +953,66 @@ public class MainView extends InitializableView<StackPane, MainViewModel>  {
         }};
     }
 
+    private static StackPane createNotificationButton(ToggleButton button, ReadOnlyBooleanProperty showNotification,
+                                                       String helpText, @Nullable ReadOnlyLongProperty count) {
+        Circle dot = new Circle(4);
+        dot.getStyleClass().add("nav-unread-dot");
+        // show unread activity without open trades, such as dispute chat
+        dot.visibleProperty().bind(count == null ? showNotification : showNotification.and(count.isEqualTo(0)));
+        // keep the indicators outside layout so the pill and label never shift
+        dot.setManaged(false);
+        dot.setMouseTransparent(true);
+
+        Label badge = count == null ? null : new Label();
+        if (badge != null) {
+            badge.getStyleClass().add("nav-count-badge");
+            badge.textProperty().bind(Bindings.createStringBinding(() -> DisplayUtils.formatBadgeCount(count.get()), count));
+            badge.visibleProperty().bind(count.greaterThan(0));
+            badge.setManaged(false);
+            badge.setMouseTransparent(true);
+            Accessibility.mute(badge);
+        }
+        StackPane container = new StackPane(button, dot) {
+            @Override
+            protected void layoutChildren() {
+                super.layoutChildren();
+                button.layout();
+                Node label = button.lookup(".text");
+                if (label != null) {
+                    Bounds bounds = sceneToLocal(label.localToScene(label.getLayoutBounds()));
+                    dot.setCenterX(bounds.getMaxX() + 8);
+                    dot.setCenterY(bounds.getMinY());
+                    if (badge != null) {
+                        badge.autosize();
+                        badge.relocate(Math.round(bounds.getMaxX() + 3), Math.round(bounds.getMinY() - badge.getHeight() / 2 - 2));
+                    }
+                }
+            }
+        };
+        if (badge != null) container.getChildren().add(badge);
+        container.getStyleClass().add("nav-notification");
+        container.setMinHeight(34);
+        container.setMaxHeight(34);
+
+        Tooltip tooltip = new Tooltip(helpText);
+        Runnable updateHelp = () -> {
+            boolean unread = showNotification.get();
+            String help = count != null && count.get() > 0 ? Res.get("portfolio.tab.pendingTrades") + ": " + count.get() : null;
+            if (unread) help = help == null ? tooltip.getText() : help + ". " + tooltip.getText();
+            button.setAccessibleHelp(help);
+            if (badge != null) badge.pseudoClassStateChanged(PseudoClass.getPseudoClass("unread"), unread);
+            if (unread) Tooltip.install(container, tooltip);
+            else Tooltip.uninstall(container, tooltip);
+        };
+        showNotification.addListener((observable, oldValue, newValue) -> updateHelp.run());
+        if (count != null) count.addListener((observable, oldValue, newValue) -> {
+            container.requestLayout();
+            updateHelp.run();
+        });
+        updateHelp.run();
+        return container;
+    }
+
     private void setupBadge(JFXBadge buttonWithBadge, StringProperty badgeNumber, BooleanProperty badgeEnabled) {
         buttonWithBadge.textProperty().bind(badgeNumber);
         // mirror the badge count for screen readers while the badge shows
@@ -1021,7 +1066,7 @@ public class MainView extends InitializableView<StackPane, MainViewModel>  {
 
             // Japanese fonts are dense, increase top nav button text size
             if (model.getPreferences() != null && "ja".equals(model.getPreferences().getUserLanguage())) {
-                this.getStyleClass().setAll("nav-secondary-button-japanese");
+                this.getStyleClass().add("nav-secondary-button-japanese");
             }
 
             // add icon

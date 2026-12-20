@@ -22,7 +22,7 @@ public enum AvailabilityResult {
     AVAILABLE("offer available"),
     OFFER_TAKEN("offer taken"),
     PRICE_OUT_OF_TOLERANCE("cannot take offer because taker's price is outside tolerance"),
-    MARKET_PRICE_NOT_AVAILABLE("cannot take offer because market price for calculating trade price is unavailable"),
+    MARKET_PRICE_NOT_AVAILABLE("cannot take offer because the offer price is unavailable"),
     @SuppressWarnings("unused") NO_ARBITRATORS("cannot take offer because no arbitrators are available"),
     NO_MEDIATORS("cannot take offer because no mediators are available"),
     USER_IGNORED("cannot take offer because user is ignored"),
@@ -31,7 +31,8 @@ public enum AvailabilityResult {
     UNCONF_TX_LIMIT_HIT("cannot take offer because you have too many unconfirmed transactions at this moment"),
     MAKER_DENIED_API_USER("cannot take offer because maker is api user"),
     PRICE_CHECK_FAILED("cannot take offer because trade price check failed"),
-    MAKER_DENIED_TAKER("cannot take offer because maker denied taker");
+    MAKER_DENIED_TAKER("cannot take offer because maker denied taker"),
+    UNSIGNED_TAKER_ACCOUNT("cannot take offer because the offer requires a signed payment account (signed by an arbitrator, or by a peer at least 30 days ago)");
 
     private final String description;
 

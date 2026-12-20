@@ -21,6 +21,8 @@ package haveno.desktop.main.portfolio.editoffer;
 import com.google.inject.Inject;
 import com.google.inject.name.Named;
 
+import haveno.common.ThreadUtils;
+import haveno.common.UserThread;
 import haveno.common.handlers.ErrorMessageHandler;
 import haveno.common.handlers.ResultHandler;
 import haveno.core.account.witness.AccountAgeWitnessService;
@@ -36,17 +38,16 @@ import haveno.core.offer.OpenOfferManager;
 import haveno.core.payment.PaymentAccount;
 import haveno.core.proto.persistable.CorePersistenceProtoResolver;
 import haveno.core.provider.price.PriceFeedService;
-import haveno.core.trade.statistics.TradeStatisticsManager;
 import haveno.core.user.Preferences;
 import haveno.core.user.User;
 import haveno.core.util.FormattingUtils;
 import haveno.core.util.coin.CoinFormatter;
-import haveno.core.util.coin.CoinUtil;
-import haveno.core.xmr.wallet.Restrictions;
 import haveno.core.xmr.wallet.XmrWalletService;
 import haveno.desktop.Navigation;
 import haveno.desktop.main.offer.MutableOfferDataModel;
 import haveno.network.p2p.P2PService;
+import javafx.beans.property.BooleanProperty;
+import javafx.beans.property.SimpleBooleanProperty;
 import lombok.Getter;
 import java.util.Optional;
 import java.util.Set;
@@ -56,6 +57,8 @@ class EditOfferDataModel extends MutableOfferDataModel {
     private final CorePersistenceProtoResolver corePersistenceProtoResolver;
     @Getter
     private OpenOffer openOffer;
+    @Getter
+    private final BooleanProperty canceling = new SimpleBooleanProperty();
     private OpenOffer.State initialState;
     private Offer editedOffer;
     private final CoreOffersService coreOffersService;
@@ -72,7 +75,6 @@ class EditOfferDataModel extends MutableOfferDataModel {
                        AccountAgeWitnessService accountAgeWitnessService,
                        @Named(FormattingUtils.BTC_FORMATTER_KEY) CoinFormatter btcFormatter,
                        CorePersistenceProtoResolver corePersistenceProtoResolver,
-                       TradeStatisticsManager tradeStatisticsManager,
                        Navigation navigation,
                        CoreOffersService coreOffersService) {
 
@@ -86,7 +88,6 @@ class EditOfferDataModel extends MutableOfferDataModel {
                 priceFeedService,
                 accountAgeWitnessService,
                 btcFormatter,
-                tradeStatisticsManager,
                 navigation);
         this.corePersistenceProtoResolver = corePersistenceProtoResolver;
         this.coreOffersService = coreOffersService;
@@ -129,17 +130,7 @@ class EditOfferDataModel extends MutableOfferDataModel {
                 paymentAccount.setSelectedTradeCurrency(selectedTradeCurrency);
         }
         
-        // TODO: update for XMR to use percent as double?
-
-        // If the security deposit got bounded because it was below the coin amount limit, it can be bigger
-        // by percentage than the restriction. We can't determine the percentage originally entered at offer
-        // creation, so just use the default value as it doesn't matter anyway.
-        double securityDepositPercent = CoinUtil.getAsPercentPerXmr(offer.getMaxSellerSecurityDeposit(), offer.getAmount());
-        if (securityDepositPercent > Restrictions.getMaxSecurityDepositPct()
-                && offer.getMaxSellerSecurityDeposit().equals(Restrictions.getMinSecurityDeposit()))
-            securityDepositPct.set(Restrictions.getDefaultSecurityDepositPct());
-        else
-            securityDepositPct.set(securityDepositPercent);
+        securityDepositPct.set(offer.getSellerSecurityDepositPct());
 
         allowAmountUpdate = false;
 
@@ -177,7 +168,8 @@ class EditOfferDataModel extends MutableOfferDataModel {
         setTriggerPrice(openOffer.getTriggerPrice());
         setPrivateOffer(offer.isPrivateOffer());
         setBuyerAsTakerWithoutDeposit(offer.hasBuyerAsTakerWithoutDeposit());
-        setSecurityDepositPct(getSecurityAsPercent(offer));
+        setRequireSignedTaker(offer.requiresSignedTaker());
+        setSecurityDepositPct(offer.getSellerSecurityDepositPct());
         setExtraInfo(offer.getOfferExtraInfo());
     }
 
@@ -208,9 +200,21 @@ class EditOfferDataModel extends MutableOfferDataModel {
     }
 
     public void onCancelEditOffer(ErrorMessageHandler errorMessageHandler) {
-        if (openOffer != null)
-            openOfferManager.editOpenOfferCancel(openOffer, initialState, () -> {
-            }, errorMessageHandler);
+        if (openOffer == null || canceling.get()) return;
+        OpenOffer canceledOffer = openOffer;
+        OpenOffer.State originalState = initialState;
+        canceling.set(true);
+        ThreadUtils.execute(() -> {
+            try {
+                if (openOfferManager.getOpenOffer(canceledOffer.getId()).orElse(null) != canceledOffer) return;
+                openOfferManager.editOpenOfferCancel(canceledOffer, originalState, () -> {
+                }, errorMessage -> UserThread.execute(() -> errorMessageHandler.handleErrorMessage(errorMessage)));
+            } catch (Exception e) {
+                UserThread.execute(() -> errorMessageHandler.handleErrorMessage(e.getMessage()));
+            } finally {
+                UserThread.execute(() -> canceling.set(false));
+            }
+        }, EditOfferDataModel.class.getSimpleName());
     }
 
     public boolean hasConflictingClone() {

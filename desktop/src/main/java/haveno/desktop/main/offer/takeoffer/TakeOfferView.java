@@ -89,6 +89,7 @@ import java.net.URI;
 import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import javafx.beans.binding.Bindings;
 import static javafx.beans.binding.Bindings.createStringBinding;
 import javafx.beans.property.SimpleBooleanProperty;
 import javafx.beans.value.ChangeListener;
@@ -162,7 +163,7 @@ public class TakeOfferView extends ActivatableViewAndModel<AnchorPane, TakeOffer
     private Notification walletFundedNotification;
     private Popup fundingAddressPopup;
     private OfferView.CloseHandler closeHandler;
-    private Subscription balanceSubscription,
+    private Subscription balanceSubscription, remainingSubscription,
             showTransactionPublishedScreenSubscription, showWarningInvalidXmrDecimalPlacesSubscription,
             isWaitingForFundsSubscription, offerWarningSubscription, errorMessageSubscription,
             isOfferAvailableSubscription;
@@ -280,6 +281,7 @@ public class TakeOfferView extends ActivatableViewAndModel<AnchorPane, TakeOffer
 
     @Override
     protected void deactivate() {
+        hideWalletFundedNotification();
         removeBindings();
         removeSubscriptions();
         removeListeners();
@@ -353,11 +355,6 @@ public class TakeOfferView extends ActivatableViewAndModel<AnchorPane, TakeOffer
             volumeInfoTextField.setContentForPrivacyPopOver(popOverLabel);
         }
 
-        if (offer.getPrice() == null)
-            new Popup().warning(Res.get("takeOffer.noPriceFeedAvailable"))
-                    .onClose(() -> close(false))
-                    .show();
-
         if (offer.getCombinedExtraInfo() != null && !offer.getCombinedExtraInfo().isEmpty()) {
             boolean noDeposit = offer.hasBuyerAsTakerWithoutDeposit();
 
@@ -377,6 +374,7 @@ public class TakeOfferView extends ActivatableViewAndModel<AnchorPane, TakeOffer
             extraInfoTextArea.setMaxHeight(300);
             extraInfoTextArea.setEditable(false);
             GUIUtil.adjustHeightAutomatically(extraInfoTextArea);
+            extraInfoTextArea.minHeightProperty().bind(Bindings.min(extraInfoTextArea.prefHeightProperty(), 300)); // page scrolls instead of shrinking box on short windows
             GridPane.setColumnSpan(extraInfoTextArea.getParent(), GridPane.REMAINING); // grid child is the wrapping vbox
 
             if (noDeposit) {
@@ -416,6 +414,7 @@ public class TakeOfferView extends ActivatableViewAndModel<AnchorPane, TakeOffer
             return;
         }
 
+        hideWalletFundedNotification();
         if (DevEnv.isDevMode()) {
             balanceSubscription.unsubscribe();
             model.onTakeOffer(() -> {
@@ -442,7 +441,7 @@ public class TakeOfferView extends ActivatableViewAndModel<AnchorPane, TakeOffer
             if (fundingAddressPopup != null) return; // already waiting
             fundingAddressPopup = new Popup();
             fundingAddressPopup.headLine(Res.get("shared.fundingAddress.headline"))
-                    .message(Res.get("shared.fundingAddress.msg"))
+                    .width(480)
                     .showBusyAnimation()
                     .closeButtonText(Res.get("shared.cancel"))
                     .onClose(() -> {
@@ -611,9 +610,14 @@ public class TakeOfferView extends ActivatableViewAndModel<AnchorPane, TakeOffer
     }
 
     private void close(boolean removeOffer) {
+        hideWalletFundedNotification();
         model.dataModel.onClose(removeOffer);
         if (closeHandler != null)
             closeHandler.close();
+    }
+
+    private void hideWalletFundedNotification() {
+        if (walletFundedNotification != null) walletFundedNotification.hide();
     }
 
     ///////////////////////////////////////////////////////////////////////////////////////////
@@ -704,12 +708,13 @@ public class TakeOfferView extends ActivatableViewAndModel<AnchorPane, TakeOffer
         errorMessageSubscription = EasyBind.subscribe(model.errorMessage, newValue -> {
             if (newValue != null) {
                 errorPopupDisplayed.set(true);
-                new Popup().error(Res.get("takeOffer.error.message", model.errorMessage.get()))
-                        .onClose(() -> {
-                            model.resetErrorMessage();
-                            close();
-                        })
-                        .show();
+                Popup popup = newValue.contains(Offer.OFFER_UNAVAILABLE_MSG)
+                        ? new Popup().warning(Res.get("takeOffer.failed.offerNotAvailable"))
+                        : new Popup().error(Res.get("takeOffer.error.message", newValue));
+                popup.onClose(() -> {
+                    model.resetErrorMessage();
+                    close();
+                }).show();
             }
         });
 
@@ -765,6 +770,7 @@ public class TakeOfferView extends ActivatableViewAndModel<AnchorPane, TakeOffer
         });
 
         balanceSubscription = EasyBind.subscribe(model.dataModel.getAvailableBalance(), balanceTextField::setBalance);
+        remainingSubscription = EasyBind.subscribe(model.dataModel.getMissingCoin(), balanceTextField::setRemainingAmount);
     }
 
     private void removeSubscriptions() {
@@ -776,6 +782,7 @@ public class TakeOfferView extends ActivatableViewAndModel<AnchorPane, TakeOffer
         showTransactionPublishedScreenSubscription.unsubscribe();
         // noSufficientFeeSubscription.unsubscribe();
         balanceSubscription.unsubscribe();
+        remainingSubscription.unsubscribe();
     }
 
     private void createListeners() {
@@ -786,7 +793,8 @@ public class TakeOfferView extends ActivatableViewAndModel<AnchorPane, TakeOffer
         };
         getShowWalletFundedNotificationListener = (observable, oldValue, newValue) -> {
             if (newValue) {
-                Notification walletFundedNotification = new Notification()
+                hideWalletFundedNotification();
+                walletFundedNotification = new Notification()
                         .headLine(Res.get("notification.walletUpdate.headline"))
                         .notification(Res.get("notification.walletUpdate.msg", HavenoUtils.formatXmr(model.dataModel.getTotalToPay().get(), true)))
                         .autoClose();
@@ -934,10 +942,7 @@ public class TakeOfferView extends ActivatableViewAndModel<AnchorPane, TakeOffer
         cancelButton1 = tuple.second;
         cancelButton1.setMaxWidth(200);
         cancelButton1.setDefaultButton(false);
-        cancelButton1.setOnAction(e -> {
-            model.dataModel.swapTradeToSavings();
-            close(false);
-        });
+        cancelButton1.setOnAction(e -> close(false));
     }
 
     private void nextStepCheckMakerTx() {
@@ -1090,15 +1095,11 @@ public class TakeOfferView extends ActivatableViewAndModel<AnchorPane, TakeOffer
                 new Popup().backgroundInfo(Res.get("takeOffer.alreadyFunded.askCancel"))
                         .closeButtonText(Res.get("shared.no"))
                         .actionButtonText(Res.get("shared.yesCancel"))
-                        .onAction(() -> {
-                            model.dataModel.swapTradeToSavings();
-                            close(false);
-                        })
+                        .onAction(() -> close(false))
                         .dontShowAgainId(key)
                         .show();
             } else {
                 close(false);
-                model.dataModel.swapTradeToSavings();
             }
         });
         cancelButton2.setDefaultButton(false);
