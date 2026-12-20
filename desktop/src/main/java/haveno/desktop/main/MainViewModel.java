@@ -126,8 +126,8 @@ public class MainViewModel implements ViewModel, HavenoSetup.HavenoSetupListener
     private final P2PService p2PService;
     private final TradeManager tradeManager;
     private final OpenOfferManager openOfferManager;
-    @Getter
     private final UpdateService updates;
+    @Getter
     private final Preferences preferences;
     private final PrivateNotificationManager privateNotificationManager;
     private final WalletPasswordWindow walletPasswordWindow;
